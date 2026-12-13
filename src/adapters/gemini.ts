@@ -2,17 +2,20 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   statSafe,
   walkFiles,
   type RawStep
 } from './common.ts'
 
-const geminiCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+const geminiCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
 
 export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const st = statSafe(filePath)
@@ -20,16 +23,19 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = geminiCache.get(filePath)
   if (hit && hit.sig === sig) {
-    return hit.session
-      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 8000 }
-      : null
+    return cloneSessionMetrics(
+      hit.session,
+      hit.session ? Date.now() - hit.session.updatedAt < 8000 : undefined
+    )
   }
 
   let doc: Record<string, unknown>
   try {
-    doc = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    doc = parsed as Record<string, unknown>
   } catch {
-    return hit?.session ?? null
+    return cloneSessionMetrics(hit?.session ?? null)
   }
   const messages = Array.isArray(doc.messages) ? (doc.messages as Record<string, unknown>[]) : []
   if (!messages.length) return null
@@ -96,21 +102,21 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
     if (ts) prevTs = ts
   }
 
+  const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, prevTs)
   const session = buildSessionMetrics({
     source: 'gemini',
     sessionId,
     title: title || `Gemini ${sessionId.slice(0, 8)}`,
     cwd,
     model,
-    updatedAt: mtimeMs,
-    running: Date.now() - mtimeMs < 8000,
+    updatedAt,
+    running: Date.now() - updatedAt < 8000,
     turnCount,
     steps
   })
 
-  if (geminiCache.size > 150) geminiCache.clear()
   geminiCache.set(filePath, { sig, session })
-  return session ? { ...session } : null
+  return cloneSessionMetrics(session)
 }
 
 export function scanGeminiSessions(

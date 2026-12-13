@@ -3,7 +3,9 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   normFsPath,
   normalizeModelName,
@@ -20,10 +22,10 @@ function dbSig(dbPath: string): string {
   return `${mainSt.size}:${Math.round(mainSt.mtimeMs)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
 }
 
-const opencodeDbCache = new Map<
+const opencodeDbCache = new LruCache<
   string,
   { sig: string; cachedAt: number; hasRunning: boolean; sessions: SessionMetrics[] }
->()
+>(32)
 
 export function defaultOpenCodeDbPath(homeDir = defaultHomeDir(), override?: string): string {
   if (override && override.trim()) return override.trim()
@@ -65,10 +67,9 @@ export function scanOpenCodeSessions(
   const hit = opencodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()
-    return hit.sessions.map((s) => ({
-      ...s,
-      running: s.running && nowMs - s.updatedAt < 120_000
-    }))
+    return hit.sessions.map((s) =>
+      cloneSessionMetrics(s, s.running && nowMs - s.updatedAt < 120_000)!
+    )
   }
 
   const cutoff = Date.now() - maxAgeMs
@@ -199,14 +200,13 @@ export function scanOpenCodeSessions(
       })
       if (built) out.push(built)
     }
-    if (opencodeDbCache.size > 32) opencodeDbCache.clear()
     opencodeDbCache.set(cacheKey, {
       sig,
       cachedAt: Date.now(),
       hasRunning: out.some((s) => s.running),
       sessions: out
     })
-    return out.map((s) => ({ ...s }))
+    return out.map((s) => cloneSessionMetrics(s)!)
   } catch {
     return []
   } finally {

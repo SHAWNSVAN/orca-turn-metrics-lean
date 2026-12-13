@@ -11,6 +11,12 @@ import type {
 export { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice }
 export type { CacheFreshnessStatus, CacheHealthInfo }
 
+function visibleCarryOverOutput(output: number | undefined, reasoning: number | undefined): number {
+  const o = Math.max(0, Number.isFinite(output) ? Number(output) : 0)
+  const r = Math.max(0, Number.isFinite(reasoning) ? Number(reasoning) : 0)
+  return Math.max(0, o - Math.min(o, r))
+}
+
 export const DEFAULT_CACHE_TTL_MINUTES = 0
 export const DEFAULT_COMPACT_RECOMMEND_K = 120
 
@@ -134,7 +140,7 @@ export const CACHE_EXPIRY_MIN_EXPIRED_TOKENS = 2000
 
 /**
  * Estimates prompt footprint carried into the next turn from latestContext
- * (input + cached + cacheWrite + output, excluding reasoning).
+ * (input + cached + cacheWrite + visible assistant output, excluding reasoning).
  */
 export function computeColdResendTokens(session: SessionMetrics | null | undefined): number {
   if (!session) return 0
@@ -144,7 +150,7 @@ export function computeColdResendTokens(session: SessionMetrics | null | undefin
       Math.max(0, ctx.input || 0) +
       Math.max(0, ctx.cached || 0) +
       Math.max(0, ctx.cacheWrite || 0) +
-      Math.max(0, ctx.output || 0)
+      visibleCarryOverOutput(ctx.output, ctx.reasoning)
     )
   }
   const latest = session.latestTurn
@@ -156,7 +162,7 @@ export function computeColdResendTokens(session: SessionMetrics | null | undefin
     Math.max(0, latest.input || 0) +
     Math.max(0, latest.cached || 0) +
     Math.max(0, latest.cacheWrite || 0) +
-    Math.max(0, latest.output || 0)
+    visibleCarryOverOutput(latest.output, latest.reasoning)
   )
 }
 
@@ -262,7 +268,7 @@ export function annotateCacheExpiryTurns(turnsChronological: TurnMetric[]): Turn
         : Math.max(0, prev.input) +
           Math.max(0, prev.cached) +
           Math.max(0, prev.cacheWrite) +
-          Math.max(0, prev.output)
+          visibleCarryOverOutput(prev.output, prev.reasoning)
 
     if (prevContext < CACHE_EXPIRY_MIN_PREV_CONTEXT) {
       delete cur.cacheExpiredTokens

@@ -473,8 +473,8 @@ export function buildUsageHistory(
         mAcc.ttftSum += t.ttftMs
         mAcc.ttftCount += 1
       }
-      if (t.genMs != null && t.genMs > 0 && t.output > 0) {
-        mAcc.timedOut += t.output
+      if (t.tps != null && Number.isFinite(t.tps) && t.tps > 0 && t.genMs != null && t.genMs > 0) {
+        mAcc.timedOut += t.tps * (t.genMs / 1000)
         mAcc.timedGenMs += t.genMs
       }
     }
@@ -550,8 +550,8 @@ export function buildUsageHistory(
         pAcc.ttftSum += t.ttftMs
         pAcc.ttftCount += 1
       }
-      if (t.genMs != null && t.genMs > 0 && t.output > 0) {
-        pAcc.timedOut += t.output
+      if (t.tps != null && Number.isFinite(t.tps) && t.tps > 0 && t.genMs != null && t.genMs > 0) {
+        pAcc.timedOut += t.tps * (t.genMs / 1000)
         pAcc.timedGenMs += t.genMs
       }
     }

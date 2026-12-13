@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -47,6 +48,34 @@ export function orcaAppDataRoots(homeDir = defaultHomeDir()): string[] {
     roots.push(path.join(xdg, 'orca'))
   }
   return [...new Set(roots)]
+}
+
+export function statBigIntSafe(p: string): fs.BigIntStats | null {
+  try {
+    return fs.statSync(p, { bigint: true })
+  } catch {
+    return null
+  }
+}
+
+export function cloneSessionMetrics(
+  session: SessionMetrics | null,
+  running?: boolean
+): SessionMetrics | null {
+  if (!session) return null
+  const copy = structuredClone(session)
+  if (running !== undefined) copy.running = running
+  return copy
+}
+
+/**
+ * Visible assistant output tokens carried into next-turn prompt context
+ * (excludes logged reasoning tokens, which are not re-sent in subsequent prompts).
+ */
+export function visibleOutputTokens(output: number, reasoning: number): number {
+  const o = Math.max(0, Number.isFinite(output) ? output : 0)
+  const r = Math.max(0, Number.isFinite(reasoning) ? reasoning : 0)
+  return Math.max(0, o - Math.min(o, r))
 }
 
 export function statSafe(p: string): fs.Stats | null {
@@ -149,6 +178,11 @@ export function cleanTitle(raw?: string | null, fallback = '未命名会话'): s
   return s.length > 48 ? `${s.slice(0, 47)}…` : s
 }
 
+export const MIN_TPS_GEN_MS = 350
+export const MIN_STEP_GEN_MS = 100
+export const MIN_TPS_OUTPUT_TOKENS = 16
+export const MAX_PLAUSIBLE_TPS = 1500
+
 export function effectiveGenMs(
   ttftMs: number | null | undefined,
   durMs: number | null | undefined,
@@ -156,11 +190,345 @@ export function effectiveGenMs(
 ): number | null {
   if (explicitGenMs != null && explicitGenMs > 0) return explicitGenMs
   if (durMs == null || durMs <= 0) return null
-  if (ttftMs != null && ttftMs >= 0) {
-    const win = durMs - ttftMs
-    if (win >= 300) return win
+  if (ttftMs != null && ttftMs >= 0 && ttftMs < durMs) {
+    return durMs - ttftMs
   }
   return durMs
+}
+
+export function computeReliableTps(
+  outputTokens: number,
+  genMs: number | null | undefined
+): number | null {
+  if (
+    !Number.isFinite(outputTokens) ||
+    outputTokens < MIN_TPS_OUTPUT_TOKENS ||
+    genMs == null ||
+    !Number.isFinite(genMs) ||
+    genMs < MIN_TPS_GEN_MS
+  ) {
+    return null
+  }
+  const tps = outputTokens / (genMs / 1000)
+  if (!Number.isFinite(tps) || tps <= 0 || tps > MAX_PLAUSIBLE_TPS) return null
+  return tps
+}
+
+export class LruCache<K, V> {
+  private readonly maxEntries: number
+  private readonly map = new Map<K, V>()
+
+  constructor(maxEntries: number) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries))
+  }
+
+  get size(): number {
+    return this.map.size
+  }
+
+  get(key: K): V | undefined {
+    const val = this.map.get(key)
+    if (val === undefined && !this.map.has(key)) return undefined
+    this.map.delete(key)
+    this.map.set(key, val as V)
+    return val
+  }
+
+  peek(key: K): V | undefined {
+    return this.map.get(key)
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key)
+    }
+    this.map.set(key, value)
+    while (this.map.size > this.maxEntries) {
+      const oldest = this.map.keys().next().value as K
+      this.map.delete(oldest)
+    }
+  }
+
+  delete(key: K): boolean {
+    return this.map.delete(key)
+  }
+
+  clear(): void {
+    this.map.clear()
+  }
+
+  keys(): IterableIterator<K> {
+    return this.map.keys()
+  }
+}
+
+const HASH_CHUNK_BYTES = 65_536
+
+export type JsonlReadMode = 'hit' | 'incremental' | 'full'
+
+export type ReadSyncFn = (
+  fd: number,
+  buffer: NodeJS.ArrayBufferView,
+  offset: number,
+  length: number,
+  position: number | null
+) => number
+
+export interface IncrementalJsonlEntry<TState, TResult> {
+  size: number
+  sizeBig: bigint
+  mtimeNs: bigint
+  ctimeNs: bigint
+  ino: bigint
+  dev: bigint
+  committedOffset: number
+  committedPrefixHash: string
+  state: TState
+  result: TResult
+  lastReadMode: JsonlReadMode
+}
+
+export interface IncrementalJsonlOptions<TState, TResult> {
+  maxEntries?: number
+  createState: (filePath: string) => TState
+  cloneState: (state: TState) => TState
+  feedLine: (state: TState, line: string) => void
+  buildResult: (state: TState, filePath: string, mtimeMs: number, st: fs.BigIntStats) => TResult
+  refreshHit?: (cached: TResult, mtimeMs: number, st: fs.BigIntStats) => TResult
+  readSync?: ReadSyncFn
+}
+
+function readExact(
+  fd: number,
+  buf: Buffer,
+  length: number,
+  position: number,
+  readFn: ReadSyncFn
+): number {
+  let total = 0
+  while (total < length) {
+    const n = readFn(fd, buf, total, length - total, position + total)
+    if (n <= 0) break
+    total += n
+  }
+  return total
+}
+
+function hashFilePrefix(
+  fd: number,
+  length: number,
+  readFn: ReadSyncFn
+): { digest: string; hasher: crypto.Hash } | null {
+  const hasher = crypto.createHash('sha256')
+  if (length <= 0) {
+    return { digest: hasher.copy().digest('hex'), hasher }
+  }
+  const chunkBuf = Buffer.allocUnsafe(Math.min(HASH_CHUNK_BYTES, length))
+  let pos = 0
+  while (pos < length) {
+    const want = Math.min(chunkBuf.length, length - pos)
+    const got = readExact(fd, chunkBuf, want, pos, readFn)
+    if (got !== want) return null
+    hasher.update(got === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, got))
+    pos += got
+  }
+  return { digest: hasher.copy().digest('hex'), hasher }
+}
+
+export class IncrementalJsonlCache<TState, TResult> {
+  private readonly cache: LruCache<string, IncrementalJsonlEntry<TState, TResult>>
+  private readonly opts: IncrementalJsonlOptions<TState, TResult>
+  private readonly readFn: ReadSyncFn
+
+  constructor(opts: IncrementalJsonlOptions<TState, TResult>) {
+    this.opts = opts
+    this.readFn = opts.readSync ?? fs.readSync
+    this.cache = new LruCache(opts.maxEntries ?? 150)
+  }
+
+  get size(): number {
+    return this.cache.size
+  }
+
+  clear(): void {
+    this.cache.clear()
+  }
+
+  delete(filePath: string): boolean {
+    return this.cache.delete(filePath)
+  }
+
+  getLastReadMode(filePath: string): JsonlReadMode | null {
+    return this.cache.peek(filePath)?.lastReadMode ?? null
+  }
+
+  getEntryStats(filePath: string): { size: number; committedOffset: number; lastReadMode: JsonlReadMode } | null {
+    const e = this.cache.peek(filePath)
+    if (!e) return null
+    return { size: e.size, committedOffset: e.committedOffset, lastReadMode: e.lastReadMode }
+  }
+
+  parse(filePath: string, mtimeMs: number): TResult | null {
+    const st = statBigIntSafe(filePath)
+    if (!st || !st.isFile()) return null
+    const hit = this.cache.get(filePath)
+    if (
+      hit &&
+      hit.sizeBig === st.size &&
+      hit.mtimeNs === st.mtimeNs &&
+      hit.ctimeNs === st.ctimeNs &&
+      (hit.ino === 0n || st.ino === 0n || (hit.ino === st.ino && hit.dev === st.dev))
+    ) {
+      hit.lastReadMode = 'hit'
+      return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
+    }
+
+    let fd: number
+    try {
+      fd = fs.openSync(filePath, 'r')
+    } catch {
+      if (!hit) return null
+      return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
+    }
+
+    try {
+      const fSt = fs.fstatSync(fd, { bigint: true })
+      const fileSize = Number(fSt.size)
+      let canIncremental = Boolean(
+        hit &&
+          hit.committedOffset > 0 &&
+          hit.committedPrefixHash &&
+          fSt.size > hit.sizeBig &&
+          fileSize >= hit.committedOffset &&
+          (hit.ino === 0n || fSt.ino === 0n || (hit.ino === fSt.ino && hit.dev === fSt.dev))
+      )
+
+      let verifiedPrefixHasher: crypto.Hash | null = null
+      if (canIncremental && hit) {
+        const verified = hashFilePrefix(fd, hit.committedOffset, this.readFn)
+        if (!verified || verified.digest !== hit.committedPrefixHash) {
+          canIncremental = false
+        } else {
+          verifiedPrefixHasher = verified.hasher
+        }
+      }
+
+      const executeParse = (incremental: boolean, prefixHasher: crypto.Hash | null): TResult => {
+        const mode: JsonlReadMode = incremental ? 'incremental' : 'full'
+        // Parse transactionally onto a fresh/cloned state so a mid-parse error never mutates cached hit.state
+        const state =
+          incremental && hit ? this.opts.cloneState(hit.state) : this.opts.createState(filePath)
+        const readStart = incremental && hit ? hit.committedOffset : 0
+
+        const toRead = Math.max(0, fileSize - readStart)
+        const deltaBuf = toRead > 0 ? Buffer.allocUnsafe(toRead) : Buffer.alloc(0)
+        const actualRead = toRead > 0 ? readExact(fd, deltaBuf, toRead, readStart, this.readFn) : 0
+        const isShortRead = actualRead < toRead
+        if (isShortRead && incremental) {
+          return executeParse(false, null)
+        }
+        const slice = isShortRead ? deltaBuf.subarray(0, actualRead) : deltaBuf
+
+        const lastNl = slice.lastIndexOf(0x0a)
+        let committedOffset = readStart
+        if (lastNl >= 0) {
+          const completeText = slice.subarray(0, lastNl + 1).toString('utf8')
+          for (const line of completeText.split('\n')) {
+            if (line) this.opts.feedLine(state, line)
+          }
+          committedOffset = readStart + lastNl + 1
+        }
+
+        let evalState = state
+        const trailingStart = lastNl >= 0 ? lastNl + 1 : 0
+        if (trailingStart < slice.length) {
+          const trailingText = slice.subarray(trailingStart).toString('utf8').trim()
+          if (trailingText) {
+            evalState = this.opts.cloneState(state)
+            this.opts.feedLine(evalState, trailingText)
+          }
+        }
+
+        const result = this.opts.buildResult(evalState, filePath, mtimeMs, fSt)
+
+        // Never commit incomplete/short-read data to cache so the next poll re-reads cleanly
+        if (isShortRead) {
+          this.cache.delete(filePath)
+          return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
+        }
+
+        let committedPrefixHash = ''
+        if (committedOffset > 0) {
+          if (incremental && prefixHasher) {
+            if (lastNl >= 0) {
+              prefixHasher.update(slice.subarray(0, lastNl + 1))
+            }
+            committedPrefixHash = prefixHasher.digest('hex')
+          } else {
+            committedPrefixHash = crypto
+              .createHash('sha256')
+              .update(slice.subarray(0, committedOffset))
+              .digest('hex')
+          }
+        }
+
+        this.cache.set(filePath, {
+          size: fileSize,
+          sizeBig: fSt.size,
+          mtimeNs: fSt.mtimeNs,
+          ctimeNs: fSt.ctimeNs,
+          ino: fSt.ino,
+          dev: fSt.dev,
+          committedOffset,
+          committedPrefixHash,
+          state,
+          result,
+          lastReadMode: mode
+        })
+        return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
+      }
+
+      return executeParse(canIncremental, verifiedPrefixHasher)
+    } catch {
+      this.cache.delete(filePath)
+      if (!hit) return null
+      return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
+    } finally {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+export interface ExtraSessionTotals {
+  input?: number
+  cached?: number
+  cacheWrite?: number
+  output?: number
+  reasoning?: number
+}
+
+/**
+ * Derives a session's authoritative `updatedAt` timestamp from recorded step/turn
+ * or event timestamps, preventing background file/DB `mtime` touches on an idle
+ * session from hijacking `updatedAt`, `running`, or `pickActiveSession`.
+ * Falls back to `fallbackMtimeMs` only when no recorded timestamp exists.
+ */
+export function resolveEffectiveUpdatedAt(
+  steps: readonly RawStep[],
+  fallbackMtimeMs: number,
+  lastEventTs = 0
+): number {
+  let maxStepTs = 0
+  for (const s of steps) {
+    if (s.endedAt > maxStepTs) maxStepTs = s.endedAt
+    if (s.startedAt > maxStepTs) maxStepTs = s.startedAt
+  }
+  const recorded = Math.max(maxStepTs, Number.isFinite(lastEventTs) && lastEventTs > 0 ? lastEventTs : 0)
+  return recorded > 0 ? recorded : fallbackMtimeMs
 }
 
 export function buildSessionMetrics(params: {
@@ -175,6 +543,8 @@ export function buildSessionMetrics(params: {
   turnCount: number
   steps: RawStep[]
   skipCacheExpiryDetection?: boolean
+  /** Session-level residual tokens reported without per-turn attribution (added only to totals, never fabricating steps or altering latestContext). */
+  extraSessionTotals?: ExtraSessionTotals
 }): SessionMetrics | null {
   const { steps } = params
   if (!steps.length && params.turnCount <= 0) return null
@@ -203,6 +573,8 @@ export function buildSessionMetrics(params: {
 
   const turns: TurnMetric[] = []
   const sortedTurnNums = [...byTurn.keys()].sort((a, b) => a - b)
+  let sessionTimedOut = 0
+  let sessionTimedGenMs = 0
 
   for (const tidx of sortedTurnNums) {
     const grp = byTurn.get(tidx) || []
@@ -238,9 +610,13 @@ export function buildSessionMetrics(params: {
       const gMs = effectiveGenMs(s.ttftMs, s.durMs, s.genMs)
       if (gMs != null && gMs > 0) {
         sumGenMs += gMs
-        if (s.output > 0) {
-          timedOut += s.output
-          timedGenMs += gMs
+        const stepOut = Math.max(0, s.output)
+        if (stepOut > 0 && gMs >= MIN_STEP_GEN_MS) {
+          const stepRate = stepOut / (gMs / 1000)
+          if (Number.isFinite(stepRate) && stepRate <= MAX_PLAUSIBLE_TPS) {
+            timedOut += stepOut
+            timedGenMs += gMs
+          }
         }
       }
     }
@@ -267,10 +643,14 @@ export function buildSessionMetrics(params: {
       ? Math.max(0, lastCall.input) +
         Math.max(0, lastCall.cached) +
         Math.max(0, lastCall.cacheWrite) +
-        Math.max(0, lastCall.output)
+        visibleOutputTokens(lastCall.output, lastCall.reasoning)
       : 0
 
-    const tps = timedOut > 0 && timedGenMs > 0 ? timedOut / (timedGenMs / 1000) : null
+    const tps = computeReliableTps(timedOut, timedGenMs)
+    if (tps != null) {
+      sessionTimedOut += timedOut
+      sessionTimedGenMs += timedGenMs
+    }
     turns.push({
       turnIndex: tidx,
       startedAt,
@@ -282,7 +662,7 @@ export function buildSessionMetrics(params: {
       output: tOut,
       reasoning: tReas,
       ttftMs: firstTtft,
-      genMs: sumGenMs > 0 ? sumGenMs : null,
+      genMs: timedGenMs > 0 ? timedGenMs : sumGenMs > 0 ? sumGenMs : null,
       durMs: sumDurMs > 0 ? sumDurMs : null,
       tps,
       live,
@@ -314,12 +694,7 @@ export function buildSessionMetrics(params: {
       }
     : null
 
-  const timedTurns = turns.filter((t) => t.tps != null && t.genMs != null && t.output > 0)
-  const avgTps =
-    timedTurns.length > 0
-      ? timedTurns.reduce((s, t) => s + t.output, 0) /
-        (timedTurns.reduce((s, t) => s + (t.genMs || 0), 0) / 1000)
-      : null
+  const avgTps = computeReliableTps(sessionTimedOut, sessionTimedGenMs)
 
   const ttftTurns = turns.filter((t) => t.ttftMs != null)
   const avgTtftMs =
@@ -329,6 +704,14 @@ export function buildSessionMetrics(params: {
 
   const turnsNewestFirst = [...turns].reverse().slice(0, 30)
   const effectiveTurnCount = Math.max(params.turnCount, turns.length)
+
+  const extra = params.extraSessionTotals
+  const finalIn = totIn + Math.max(0, Number(extra?.input || 0))
+  const finalCached = totCached + Math.max(0, Number(extra?.cached || 0))
+  const finalWrite = totWrite + Math.max(0, Number(extra?.cacheWrite || 0))
+  const finalOut = totOut + Math.max(0, Number(extra?.output || 0))
+  const extraReas = Math.max(0, Number(extra?.reasoning || 0))
+  const finalTotReas = extraReas > 0 ? Math.min(finalOut, totReas + extraReas) : totReas
 
   return {
     key: `${params.source}:${params.sessionId}`,
@@ -342,13 +725,13 @@ export function buildSessionMetrics(params: {
     running: Boolean(params.running),
     turnCount: effectiveTurnCount,
     totals: {
-      input: totIn,
-      cached: totCached,
-      cacheWrite: totWrite,
-      output: totOut,
-      reasoning: totReas,
-      totalTokens: totIn + totCached + totWrite + totOut,
-      cachePct: calcCachePct(totIn, totCached, totWrite)
+      input: finalIn,
+      cached: finalCached,
+      cacheWrite: finalWrite,
+      output: finalOut,
+      reasoning: finalTotReas,
+      totalTokens: finalIn + finalCached + finalWrite + finalOut,
+      cachePct: calcCachePct(finalIn, finalCached, finalWrite)
     },
     latestTurn: turnsNewestFirst[0] || null,
     latestContext,

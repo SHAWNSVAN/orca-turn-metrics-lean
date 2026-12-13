@@ -27,7 +27,9 @@
 - **浅色 / 深色 / 自动主题自适应**：侧边栏面板与独立浮窗均自动跟随 Orca 浅色/深色主题与 `--orca-*` 变量，也可在面板/浮窗顶部或插件设置中手动切换 `自动 / 浅色 / 深色` 并实时同步。
 - **详情侧边栏与可选底栏上方浮窗**：点击底部状态栏可一键展开/收起右侧面板（默认跨平台标准模式）；也可在设置或面板顶部开启「底栏浮窗」开关（`clickOpenMode: popover`）或执行命令 `turn-metrics.togglePopover`，点击底栏后直接在状态栏正上方弹出独立置顶宽屏浮窗（支持失焦自动关闭 `popoverAutoClose`、Esc 关闭、临时固定、自定义默认视图 `defaultPanelTab`，以及浅色/深色/自动主题同步）。
 - **365 天用量历史、项目聚合与模型分布**：一键切换「用量历史」视图，支持 `全部 / 90天 / 30天 / 7天` 时间范围筛选，展示会话数、消息数、总 Token、活跃天数、当前/最长连续天数、缓存命中节省、估算费用、GitHub 风格 365 天活动热力图，以及 **按项目聚合统计**（自动合并同一项目的多个 worktree 与多 Agent 消耗）与各模型、各 Agent 用量占比排行。
-- **三种口径一键切换与 Agent 前缀**：支持在面板或设置中切换 **会话累计**、**最近回合**、**当前上下文**，以及是否在状态栏显示 Agent 前缀（`[AGY]`/`[CC]`/`[CDX]`/`[OC]`/`[GEM]`/`[pi]`/`[HRM]`）。
+- **状态栏档位、自由组合显示项、三种口径与 Agent 前缀**：支持在面板或设置中一键切换 **极简**（`126.8 tok/s`）、**日常**（`12.3k • 92% │ TTFT 1.2s │ 126.8 tok/s`）、**完整**（默认）与 **自定义**（`statusBarPreset` + `statusBarSections`），并可在面板中自由勾选任意组合的 6 个状态栏指标（`Tokens` / `缓存` / `推理占比` / `回合` / `TTFT` / `速率`）；支持 **会话累计 / 最近回合 / 当前上下文** 口径与 Agent 前缀（`[AGY]`/`[CC]`/`[CDX]`/`[OC]`/`[GEM]`/`[pi]`/`[HRM]`），即使极简模式下悬停 Tooltip 依然保留完整明细。
+- **推理 Token 占比与更精准的 TTFT / 速率统计**：当 Agent 日志记录了思考（Reasoning/Thinking）Token 时，在底部状态栏（`推理 xx%`，自定义模式显式开启且无数据时显示 `推理 --`）、「当前会话」摘要、回合明细与 Tooltip 中展示真实数量及占输出比例（当会话未单独上报思考 Token 时，摘要区诚实提示「该会话未单独上报思考 Token」，不编造估算值）；区分 Codex 首次内部活动与首个可见文本响应以提升 TTFT 准确度，并过滤极短回合因日志时间粒度导致的 `tok/s` 异常尖峰。
+- **增量 JSONL 读取与 LRU 缓存**：对持续追加写入的 JSONL 会话日志（Codex、Claude Code、pi、Hermes）按字节偏移量增量读取，安全处理半行写入与截断回退，并在全部适配器中采用有界 LRU 缓存。
 - **缓存保鲜预警与过期重算提示（可选开关 + 面板内自定义阈值）**：长时间离开后回到旧会话时，在发送下一条消息前即可直观看到提示词缓存状态（**缓存有效 / 缓存快过期了 / 缓存可能已过期**）与 1 秒平滑倒计时（默认按模型/厂家自动窗口：DeepSeek `60m`、Google Gemini `10m`、Claude / OpenAI / Qwen / GLM / Kimi / Grok / 豆包 / MiniMax / Mistral / Nova / Llama `5m`，未知模型按 Agent 兜底）、续聊预计重算 Token 数及命中 vs 重算估算费用对比；超出提醒阈值（默认 `120k`）时自动提示 `/compact` 压缩或新开会话，并在底部状态栏与 Tooltip 醒目提示 `⚠缓存已过`，同时在「回合明细」中标记实际发生缓存失效重算的回合（自动排除 `/compact` 缩容与多工具调用误报）。支持点击卡片右上角 `⚙` 直接在面板内修改提醒阈值与保鲜窗口，或通过 `缓存预警: 开/关` / `enableCacheExpiryWarning` 一键开关。
 - **丝滑流式渲染与动态指标**：基于 Key 的增量 DOM 局部更新（实时刷新不闪烁，完整保留滚动位置、悬停与焦点），配合 `requestAnimationFrame` 等宽数字平滑插值、骨架屏加载占位、生成中实时脉冲/流光状态提示、自适应深浅主题的细滚动条与热力图滚轮/拖拽浏览，并完整遵循 `prefers-reduced-motion` 无障碍设置。
 - **零外部依赖、纯本地只读**：仅使用 Node.js 内置模块（含 `node:sqlite`），绝不修改任何会话数据库，不发起任何外部网络请求，不上传任何数据。
@@ -52,6 +54,8 @@ orca plugin install https://github.com/lciop123/orca-turn-metrics.git
 | `clickOpenMode` | `sidebar`（默认）、`popover` | 点击底部状态栏时打开官方右侧边栏或独立悬浮窗 |
 | `defaultPanelTab` | `history`（默认）、`live` | 打开面板或浮窗时默认展示的视图 |
 | `tokenScope` | `session`（默认）、`turn`、`context` | 状态栏显示的 Token 与缓存率口径 |
+| `statusBarPreset` | `full`（默认）、`standard`、`minimal`、`custom` | 状态栏显示档位（`minimal` 仅速率或用量、`standard` 日常档位、`full` 完整字段、`custom` 按 `statusBarSections` 自由组合；悬停 Tooltip 始终展示完整明细） |
+| `statusBarSections` | `tokens,cache,reasoning,turns,ttft,speed`（默认） | `statusBarPreset` 为 `custom` 时展示的状态栏指标（逗号分隔，也可在面板内点击胶囊自由勾选） |
 | `showAgentPrefix` | `false`（默认）、`true` | 是否在状态栏指标前显示 Agent 简短标签 |
 | `popoverAutoClose` | `true`（默认）、`false` | 独立悬浮窗失去焦点时是否自动关闭 |
 | `pollIntervalSec` | `3`（范围 `2`–`60`） | 后台定时扫描活跃会话的间隔（秒） |

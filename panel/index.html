@@ -67,6 +67,7 @@
       <span class="vsep"></span>
       <div class="seg-val" id="mTps">-- tok/s</div>
     </section>
+    <div class="settings-notice" id="settingsNotice" role="alert" style="display:none"></div>
 
     <!-- Main tabs: Usage History / Live Session -->
     <nav class="main-tabs" id="mainTabs" aria-label="Main views">
@@ -223,6 +224,7 @@
               <input class="ch-input" id="chTtlInput" type="number" min="0" max="1440" step="1" inputmode="numeric" placeholder="0 = auto">
             </label>
           </div>
+          <div class="ch-editor-error" id="chEditorError" role="alert" style="display:none"></div>
           <div class="ch-editor-foot">
             <span class="ch-editor-hint muted" id="chEditorHint" data-i18n="chEditorHint">Window 0 = auto by model (DeepSeek 60m · Gemini 10m · others 5m) · 0k = off</span>
             <div class="ch-editor-actions">
@@ -233,12 +235,20 @@
         </div>
       </section>
 
-      <!-- Scope toggle, cache warning toggle & status bar prefix -->
+      <!-- Scope toggle, status bar preset, cache warning toggle & prefix -->
       <section class="controls">
-        <div class="seg-ctrl" id="scopeCtrl">
-          <button data-scope="session" data-i18n="scopeSession" class="on">Session</button>
-          <button data-scope="turn" data-i18n="scopeTurn">Last Turn</button>
-          <button data-scope="context" data-i18n="scopeContext">Context</button>
+        <div class="controls-left">
+          <div class="seg-ctrl" id="scopeCtrl">
+            <button data-scope="session" data-i18n="scopeSession" class="on">Session</button>
+            <button data-scope="turn" data-i18n="scopeTurn">Last Turn</button>
+            <button data-scope="context" data-i18n="scopeContext">Context</button>
+          </div>
+          <div class="seg-ctrl" id="presetCtrl" title="Status bar display preset" aria-label="Status bar display preset">
+            <button data-preset="minimal" data-i18n="presetMinimal">Minimal</button>
+            <button data-preset="standard" data-i18n="presetStandard">Standard</button>
+            <button data-preset="full" data-i18n="presetFull" class="on">Full</button>
+            <button data-preset="custom" data-i18n="presetCustom">Custom</button>
+          </div>
         </div>
         <div class="controls-right">
           <button class="btn-icon toggle-pill cache-alert-btn on" id="cacheAlertToggleBtn" type="button" title="Cache expiry warning is On (click to turn off)">Cache Alert: On</button>
@@ -246,6 +256,14 @@
             <input type="checkbox" id="prefixChk">
             <span data-i18n="prefixLabel">Agent prefix in status bar</span>
           </label>
+        </div>
+        <div class="section-pills" id="sectionCtrl" role="group" title="Toggle status bar sections" aria-label="Toggle status bar sections">
+          <button type="button" class="section-pill on" data-section="tokens" data-i18n="secTokens" aria-pressed="true">Tokens</button>
+          <button type="button" class="section-pill on" data-section="cache" data-i18n="secCache" aria-pressed="true">Cache</button>
+          <button type="button" class="section-pill on" data-section="reasoning" data-i18n="secReasoning" aria-pressed="true">Reasoning</button>
+          <button type="button" class="section-pill on" data-section="turns" data-i18n="secTurns" aria-pressed="true">Turns</button>
+          <button type="button" class="section-pill on" data-section="ttft" data-i18n="secTtft" aria-pressed="true">TTFT</button>
+          <button type="button" class="section-pill on" data-section="speed" data-i18n="secSpeed" aria-pressed="true">Speed</button>
         </div>
       </section>
 
@@ -272,6 +290,7 @@
           <div class="stat">
             <span class="k" data-i18n="statOutput">Output (incl. thinking)</span>
             <span class="v" id="sOutput">0</span>
+            <span class="stat-sub muted" id="sReasoning" style="display:none"></span>
           </div>
           <div class="stat">
             <span class="k" data-i18n="statAvg">Session Avg</span>

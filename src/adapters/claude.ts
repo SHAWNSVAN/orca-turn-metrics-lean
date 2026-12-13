@@ -1,13 +1,14 @@
-import fs from 'node:fs'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  IncrementalJsonlCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
   parseIsoMs,
-  statSafe,
+  resolveEffectiveUpdatedAt,
   walkFiles,
   type RawStep
 } from './common.ts'
@@ -42,174 +43,211 @@ type GroupAcc = {
   reasoning: number
 }
 
-const claudeCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+interface ClaudeParseState {
+  sessionId: string
+  cwd?: string
+  branch?: string
+  title: string
+  turnCount: number
+  lastEventTs: number
+  lastReqTs: number
+  lastReqId: string
+  lastReqModel?: string
+  reqById: Map<string, { ts: number; model?: string }>
+  groups: Map<string, GroupAcc>
+}
+
+function createClaudeState(filePath: string): ClaudeParseState {
+  return {
+    sessionId: path.basename(filePath, '.jsonl'),
+    title: '',
+    turnCount: 0,
+    lastEventTs: 0,
+    lastReqTs: 0,
+    lastReqId: '',
+    reqById: new Map(),
+    groups: new Map()
+  }
+}
+
+function cloneClaudeState(state: ClaudeParseState): ClaudeParseState {
+  return {
+    ...state,
+    reqById: new Map(state.reqById),
+    groups: new Map([...state.groups.entries()].map(([k, v]) => [k, { ...v }]))
+  }
+}
+
+function feedClaudeLine(state: ClaudeParseState, line: string): void {
+  const trimmed = line.trim()
+  if (!trimmed) return
+  let row: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    row = parsed as Record<string, unknown>
+  } catch {
+    return
+  }
+
+  const ts = parseIsoMs(row.timestamp)
+  const markEventTs = () => {
+    if (ts > state.lastEventTs) state.lastEventTs = ts
+  }
+  if (typeof row.cwd === 'string' && row.cwd) state.cwd = row.cwd
+  if (typeof row.gitBranch === 'string' && row.gitBranch) state.branch = row.gitBranch
+  if (typeof row.sessionId === 'string' && row.sessionId) state.sessionId = row.sessionId
+  else if (typeof row.session_id === 'string' && row.session_id) state.sessionId = row.session_id
+
+  if (row.type === 'api-request') {
+    markEventTs()
+    const rid = typeof row.id === 'string' ? row.id : ''
+    const params = row.params as Record<string, unknown> | undefined
+    const rm = typeof params?.model === 'string' ? params.model : undefined
+    if (rid && ts) state.reqById.set(rid, { ts, model: rm })
+    if (ts) {
+      state.lastReqId = rid
+      state.lastReqTs = ts
+      state.lastReqModel = rm
+    }
+    return
+  }
+
+  if (row.type === 'user') {
+    if (!row.isMeta) {
+      markEventTs()
+      const msg = row.message as Record<string, unknown> | undefined
+      const userText = extractUserText(msg?.content)
+      if (userText) {
+        state.turnCount++
+        if (!state.title) state.title = userText
+      }
+      if (ts) state.lastReqTs = ts
+    }
+    return
+  }
+
+  if (row.type !== 'assistant') return
+  const msg = (row.message || {}) as Record<string, unknown>
+  const usage = msg.usage as Record<string, unknown> | undefined
+  if (!usage) {
+    const content = msg.content
+    const hasContent =
+      (typeof content === 'string' && content.trim().length > 0) ||
+      (Array.isArray(content) && content.length > 0)
+    if (hasContent) markEventTs()
+    return
+  }
+  markEventTs()
+
+  const msgId = String(msg.id || row.uuid || ts)
+  const reqRef = String(row.requestRef || row.requestId || state.lastReqId || '')
+  const dedupId = `${msgId}:${row.requestId ? String(row.requestId) : ''}`
+  const reqInfo =
+    (reqRef ? state.reqById.get(reqRef) : undefined) ||
+    (state.lastReqTs && ts >= state.lastReqTs && ts - state.lastReqTs < 600_000
+      ? { ts: state.lastReqTs, model: state.lastReqModel }
+      : undefined)
+
+  const rawModel =
+    typeof msg.model === 'string' && msg.model && msg.model !== '<synthetic>'
+      ? msg.model
+      : reqInfo?.model
+  const model = normalizeModelName(rawModel)
+  const outDetails = usage.output_tokens_details as Record<string, unknown> | undefined
+
+  const input = Math.max(0, Number(usage.input_tokens || 0))
+  const cached = Math.max(0, Number(usage.cache_read_input_tokens || 0))
+  const cacheWrite = Math.max(0, Number(usage.cache_creation_input_tokens || 0))
+  const reasoning = Math.max(0, Number(outDetails?.thinking_tokens || 0))
+  // Anthropic output_tokens already includes thinking_tokens (subset-style)
+  const output = Math.max(Math.max(0, Number(usage.output_tokens || 0)), reasoning)
+
+  const prev = state.groups.get(dedupId)
+  if (!prev) {
+    state.groups.set(dedupId, {
+      turnIndex: Math.max(1, state.turnCount),
+      firstTs: ts,
+      lastTs: ts,
+      startTs: reqInfo?.ts,
+      model,
+      input,
+      cached,
+      cacheWrite,
+      output,
+      reasoning
+    })
+  } else {
+    prev.lastTs = Math.max(prev.lastTs, ts)
+    prev.input = Math.max(prev.input, input)
+    prev.cached = Math.max(prev.cached, cached)
+    prev.cacheWrite = Math.max(prev.cacheWrite, cacheWrite)
+    prev.output = Math.max(prev.output, output)
+    prev.reasoning = Math.max(prev.reasoning, reasoning)
+    if (model) prev.model = model
+  }
+  if (ts) state.lastReqTs = ts
+}
+
+const claudeCache = new IncrementalJsonlCache<ClaudeParseState, SessionMetrics | null>({
+  maxEntries: 150,
+  createState: createClaudeState,
+  cloneState: cloneClaudeState,
+  feedLine: feedClaudeLine,
+  buildResult: (state, _filePath, mtimeMs) => {
+    const steps: RawStep[] = [...state.groups.values()].map((g) => {
+      const chunkSpan = g.lastTs > g.firstTs ? g.lastTs - g.firstTs : 0
+      const durMs = g.startTs
+        ? Math.max(g.firstTs, g.lastTs) - g.startTs
+        : chunkSpan > 0
+          ? chunkSpan
+          : null
+      const hasStreamSpan = chunkSpan >= 500
+      const ttftMs =
+        hasStreamSpan && g.startTs && g.firstTs >= g.startTs ? g.firstTs - g.startTs : null
+      const genMs = hasStreamSpan ? chunkSpan : durMs
+      return {
+        turnIndex: g.turnIndex,
+        startedAt: g.startTs || g.firstTs,
+        endedAt: Math.max(g.firstTs, g.lastTs),
+        model: g.model,
+        input: g.input,
+        cached: g.cached,
+        cacheWrite: g.cacheWrite,
+        output: g.output,
+        reasoning: g.reasoning,
+        ttftMs,
+        durMs,
+        genMs
+      }
+    })
+    const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, state.lastEventTs)
+    return buildSessionMetrics({
+      source: 'claude',
+      sessionId: state.sessionId,
+      title: state.title || `Claude ${state.sessionId.slice(0, 8)}`,
+      cwd: state.cwd,
+      branch: state.branch,
+      updatedAt,
+      running: Date.now() - updatedAt < 8000,
+      turnCount: state.turnCount,
+      steps
+    })
+  },
+  refreshHit: (session) =>
+    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
+})
 
 export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  const st = statSafe(filePath)
-  if (!st) return null
-  const sig = `${st.size}:${Math.round(st.mtimeMs)}`
-  const hit = claudeCache.get(filePath)
-  if (hit && hit.sig === sig) {
-    return hit.session
-      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 8000 }
-      : null
-  }
+  return claudeCache.parse(filePath, mtimeMs)
+}
 
-  let raw = ''
-  try {
-    raw = fs.readFileSync(filePath, 'utf8')
-  } catch {
-    return hit?.session ?? null
-  }
+export function getClaudeCacheStats(filePath: string) {
+  return claudeCache.getEntryStats(filePath)
+}
 
-  let sessionId = path.basename(filePath, '.jsonl')
-  let cwd: string | undefined
-  let branch: string | undefined
-  let title = ''
-  let turnCount = 0
-  let lastReqTs = 0
-  let lastReqId = ''
-  let lastReqModel: string | undefined
-  const reqById = new Map<string, { ts: number; model?: string }>()
-  const groups = new Map<string, GroupAcc>()
-
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    let row: Record<string, unknown>
-    try {
-      row = JSON.parse(trimmed) as Record<string, unknown>
-    } catch {
-      continue
-    }
-
-    const ts = parseIsoMs(row.timestamp)
-    if (typeof row.cwd === 'string' && row.cwd) cwd = row.cwd
-    if (typeof row.gitBranch === 'string' && row.gitBranch) branch = row.gitBranch
-    if (typeof row.sessionId === 'string' && row.sessionId) sessionId = row.sessionId
-    else if (typeof row.session_id === 'string' && row.session_id) sessionId = row.session_id
-
-    if (row.type === 'api-request') {
-      const rid = typeof row.id === 'string' ? row.id : ''
-      const params = row.params as Record<string, unknown> | undefined
-      const rm = typeof params?.model === 'string' ? params.model : undefined
-      if (rid && ts) reqById.set(rid, { ts, model: rm })
-      if (ts) {
-        lastReqId = rid
-        lastReqTs = ts
-        lastReqModel = rm
-      }
-      continue
-    }
-
-    if (row.type === 'user') {
-      if (!row.isMeta) {
-        const msg = row.message as Record<string, unknown> | undefined
-        const userText = extractUserText(msg?.content)
-        if (userText) {
-          turnCount++
-          if (!title) title = userText
-        }
-      }
-      if (ts) lastReqTs = ts
-      continue
-    }
-
-    if (row.type !== 'assistant') continue
-    const msg = (row.message || {}) as Record<string, unknown>
-    const usage = msg.usage as Record<string, unknown> | undefined
-    if (!usage) continue
-
-    const msgId = String(msg.id || row.uuid || ts)
-    const reqRef = String(row.requestRef || row.requestId || lastReqId || '')
-    const dedupId = `${msgId}:${row.requestId ? String(row.requestId) : ''}`
-    const reqInfo =
-      (reqRef ? reqById.get(reqRef) : undefined) ||
-      (lastReqTs && ts >= lastReqTs && ts - lastReqTs < 600_000
-        ? { ts: lastReqTs, model: lastReqModel }
-        : undefined)
-
-    const rawModel =
-      typeof msg.model === 'string' && msg.model && msg.model !== '<synthetic>'
-        ? msg.model
-        : reqInfo?.model
-    const model = normalizeModelName(rawModel)
-    const outDetails = usage.output_tokens_details as Record<string, unknown> | undefined
-
-    const input = Math.max(0, Number(usage.input_tokens || 0))
-    const cached = Math.max(0, Number(usage.cache_read_input_tokens || 0))
-    const cacheWrite = Math.max(0, Number(usage.cache_creation_input_tokens || 0))
-    const output = Math.max(0, Number(usage.output_tokens || 0))
-    const reasoning = Math.max(0, Number(outDetails?.thinking_tokens || 0))
-
-    const prev = groups.get(dedupId)
-    if (!prev) {
-      groups.set(dedupId, {
-        turnIndex: Math.max(1, turnCount),
-        firstTs: ts,
-        lastTs: ts,
-        startTs: reqInfo?.ts,
-        model,
-        input,
-        cached,
-        cacheWrite,
-        output,
-        reasoning
-      })
-    } else {
-      prev.lastTs = Math.max(prev.lastTs, ts)
-      prev.input = Math.max(prev.input, input)
-      prev.cached = Math.max(prev.cached, cached)
-      prev.cacheWrite = Math.max(prev.cacheWrite, cacheWrite)
-      prev.output = Math.max(prev.output, output)
-      prev.reasoning = Math.max(prev.reasoning, reasoning)
-      if (model) prev.model = model
-    }
-    if (ts) lastReqTs = ts
-  }
-
-  const steps: RawStep[] = [...groups.values()].map((g) => {
-    const chunkSpan = g.lastTs > g.firstTs ? g.lastTs - g.firstTs : 0
-    const durMs = g.startTs
-      ? Math.max(g.firstTs, g.lastTs) - g.startTs
-      : chunkSpan > 0
-        ? chunkSpan
-        : null
-    const hasStreamSpan = chunkSpan >= 500
-    const ttftMs =
-      hasStreamSpan && g.startTs && g.firstTs >= g.startTs ? g.firstTs - g.startTs : null
-    const genMs = hasStreamSpan ? chunkSpan : durMs
-    return {
-      turnIndex: g.turnIndex,
-      startedAt: g.startTs || g.firstTs,
-      endedAt: Math.max(g.firstTs, g.lastTs),
-      model: g.model,
-      input: g.input,
-      cached: g.cached,
-      cacheWrite: g.cacheWrite,
-      output: g.output,
-      reasoning: g.reasoning,
-      ttftMs,
-      durMs,
-      genMs
-    }
-  })
-
-  const session = buildSessionMetrics({
-    source: 'claude',
-    sessionId,
-    title: title || `Claude ${sessionId.slice(0, 8)}`,
-    cwd,
-    branch,
-    updatedAt: mtimeMs,
-    running: Date.now() - mtimeMs < 8000,
-    turnCount,
-    steps
-  })
-
-  if (claudeCache.size > 150) claudeCache.clear()
-  claudeCache.set(filePath, { sig, session })
-  return session ? { ...session } : null
+export function clearClaudeCache(): void {
+  claudeCache.clear()
 }
 
 export function scanClaudeSessions(

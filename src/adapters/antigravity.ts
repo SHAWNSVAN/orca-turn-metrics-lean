@@ -3,12 +3,15 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
   orcaAppDataRoots,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   statSafe,
   type RawStep
 } from './common.ts'
@@ -78,7 +81,7 @@ function parseStepMetadata(buf: Uint8Array): StepTiming {
   return { startMs, firstMs, endMs, ttftMs, genMs, durMs }
 }
 
-const dbMemo = new Map<string, { sig: string; info: AgyDbInfo }>()
+const dbMemo = new LruCache<string, { sig: string; info: AgyDbInfo }>(200)
 const req = createRequire(import.meta.url)
 
 function isOrcaScratchPath(p: string): boolean {
@@ -140,7 +143,6 @@ function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
       db.close()
     }
     const info: AgyDbInfo = { cwd, timings }
-    if (dbMemo.size > 200) dbMemo.clear()
     dbMemo.set(dbPath, { sig, info })
     return info
   } catch {
@@ -200,10 +202,24 @@ function discoverBrainDirs(homeDir: string): string[] {
   return dirs
 }
 
-const sessionCache = new Map<
+const sessionCache = new LruCache<
   string,
-  { sig: string; transcriptMtimeMs: number; session: SessionMetrics | null }
->()
+  { sig: string; liveStepStartMs: number; session: SessionMetrics | null }
+>(150)
+
+export function clearAntigravityCache(): void {
+  sessionCache.clear()
+  dbMemo.clear()
+}
+
+function isAntigravitySessionRunning(
+  updatedAt: number,
+  liveStepStartMs: number,
+  nowMs = Date.now()
+): boolean {
+  if (liveStepStartMs > 0 && nowMs - liveStepStartMs < 120_000) return true
+  return updatedAt > 0 && nowMs - updatedAt < 8000
+}
 
 export function parseAntigravityFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const normPath = filePath.replace(/\\/g, '/')
@@ -218,9 +234,12 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const sig = `${st.size}:${Math.round(st.mtimeMs)}:${dbSt?.size || 0}:${Math.round(dbSt?.mtimeMs || 0)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
   const cached = sessionCache.get(filePath)
   if (cached && cached.sig === sig) {
-    return cached.session
-      ? { ...cached.session, running: Date.now() - cached.transcriptMtimeMs < 8000 }
-      : null
+    return cloneSessionMetrics(
+      cached.session,
+      cached.session
+        ? isAntigravitySessionRunning(cached.session.updatedAt, cached.liveStepStartMs)
+        : undefined
+    )
   }
 
   const dbInfo = readAntigravityDb(filePath, convId)
@@ -229,13 +248,42 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   let turnCount = 0
   let model: string | undefined
   let prevStepTs = 0
+  let lastEventTs = 0
   const steps: RawStep[] = []
+
+  let latestCompletedEndMs = 0
+  let latestCompletedIdx = -1
+  let liveStepStartMs = 0
+  let liveStepIdx = -1
+  for (const [idx, timing] of dbInfo.timings.entries()) {
+    const dbTs = Math.max(timing.endMs || 0, timing.firstMs || 0, timing.startMs || 0)
+    if (dbTs > lastEventTs) lastEventTs = dbTs
+    if (timing.endMs) {
+      if (timing.endMs > latestCompletedEndMs) latestCompletedEndMs = timing.endMs
+      if (idx > latestCompletedIdx) latestCompletedIdx = idx
+    }
+    if (timing.startMs && !timing.endMs) {
+      if (
+        timing.startMs > liveStepStartMs ||
+        (timing.startMs === liveStepStartMs && idx > liveStepIdx)
+      ) {
+        liveStepStartMs = timing.startMs
+        liveStepIdx = idx
+      }
+    }
+  }
+  if (
+    liveStepStartMs > 0 &&
+    (latestCompletedEndMs >= liveStepStartMs || latestCompletedIdx > liveStepIdx)
+  ) {
+    liveStepStartMs = 0
+  }
 
   let raw = ''
   try {
     raw = fs.readFileSync(filePath, 'utf8')
   } catch {
-    return cached?.session ?? null
+    return cloneSessionMetrics(cached?.session ?? null)
   }
 
   for (const line of raw.split('\n')) {
@@ -247,7 +295,9 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     }
     let row: Record<string, unknown>
     try {
-      row = JSON.parse(trimmed) as Record<string, unknown>
+      const parsed: unknown = JSON.parse(trimmed)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      row = parsed as Record<string, unknown>
     } catch {
       continue
     }
@@ -255,6 +305,8 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     const stepIdx = Number(row.step_index ?? -1)
     const createdMs = parseIsoMs(row.created_at)
     const dbt = stepIdx >= 0 ? dbInfo.timings.get(stepIdx) : undefined
+    const rowEventTs = Math.max(dbt?.endMs || 0, dbt?.firstMs || 0, dbt?.startMs || 0, createdMs || 0)
+    if (rowEventTs > lastEventTs) lastEventTs = rowEventTs
     const ts = dbt?.startMs || createdMs || prevStepTs
 
     if (row.type === 'USER_INPUT') {
@@ -276,16 +328,26 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     const rowModel = normalizeModelName(String(row.model || ''))
     if (rowModel) model = rowModel
     const turnIdx = Math.max(1, turnCount)
+    const hasExplicitStartWithoutEnd = Boolean(dbt?.startMs && !dbt?.endMs && !dbt?.durMs)
     const fallbackDur =
-      !dbt?.durMs && prevStepTs && ts > prevStepTs && ts - prevStepTs < 300_000
+      !dbt?.durMs &&
+      !hasExplicitStartWithoutEnd &&
+      prevStepTs &&
+      ts > prevStepTs &&
+      ts - prevStepTs < 300_000
         ? ts - prevStepTs
         : undefined
     const durMs = dbt?.durMs ?? fallbackDur
-    const endTs = dbt?.endMs || (ts && durMs ? ts + durMs : ts)
+    const stepStartTs = dbt?.startMs || (fallbackDur != null ? prevStepTs : ts)
+    const endTs = dbt?.endMs || (dbt?.durMs && ts ? ts + dbt.durMs : ts)
+    if (endTs > lastEventTs) lastEventTs = endTs
+    if (liveStepStartMs > 0 && stepIdx > liveStepIdx && endTs > liveStepStartMs) {
+      liveStepStartMs = 0
+    }
 
     steps.push({
       turnIndex: turnIdx,
-      startedAt: ts,
+      startedAt: stepStartTs,
       endedAt: endTs,
       model: rowModel,
       input: Math.max(0, Number(row.input_tokens || 0)),
@@ -301,22 +363,21 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   }
 
   const transcriptMtimeMs = Math.max(mtimeMs, st.mtimeMs)
-  const latestUpdate = Math.max(transcriptMtimeMs, walSt?.mtimeMs || 0, dbSt?.mtimeMs || 0)
+  const effectiveUpdatedAt = resolveEffectiveUpdatedAt(steps, transcriptMtimeMs, lastEventTs)
   const session = buildSessionMetrics({
     source: 'antigravity',
     sessionId: convId,
     title: title || `Antigravity ${convId.slice(0, 8)}`,
     cwd,
     model,
-    updatedAt: latestUpdate,
-    running: Date.now() - transcriptMtimeMs < 8000,
+    updatedAt: effectiveUpdatedAt,
+    running: isAntigravitySessionRunning(effectiveUpdatedAt, liveStepStartMs),
     turnCount,
     steps
   })
 
-  if (sessionCache.size > 150) sessionCache.clear()
-  sessionCache.set(filePath, { sig, transcriptMtimeMs, session })
-  return session ? { ...session } : null
+  sessionCache.set(filePath, { sig, liveStepStartMs, session })
+  return cloneSessionMetrics(session)
 }
 
 export function scanAntigravitySessions(

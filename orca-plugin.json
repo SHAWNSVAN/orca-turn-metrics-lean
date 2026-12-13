@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "execution": "trusted-worker",
-  "description": "Live status bar & companion panel for per-session tokens, cache hit rate, turns, TTFT & tok/s, with a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 7 agents (Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, pi, Hermes). 底部状态栏与详情面板实时展示 Token、缓存命中率、回合数、TTFT 与 tok/s，内置 365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
+  "description": "Live status bar & companion panel for per-session tokens, cache hit rate, reasoning share, turns, TTFT & tok/s, with Minimal/Standard/Full/Custom status bar presets, a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 7 agents (Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, pi, Hermes). 底部状态栏与详情面板实时展示 Token、缓存命中率、思考占比、回合数、TTFT 与 tok/s，支持极简/日常/完整/自定义状态栏档位、365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Turn Metrics v1.6.0: live status bar, cache freshness & cold-start warning, 365-day heatmap & project/model analytics. 对话速率与用量 v1.6.0 预览。"
+    "alt": "Turn Metrics v1.7.0: live status bar presets, reasoning token share, cache freshness warning, 365-day heatmap & project/model analytics. 对话速率与用量 v1.7.0 预览。"
   },
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
@@ -114,6 +114,26 @@
           "context"
         ],
         "default": "session"
+      },
+      {
+        "key": "statusBarPreset",
+        "title": "Status Bar Display Preset / 状态栏显示档位",
+        "description": "Choose status bar compactness: minimal (speed or token summary only), standard (tokens/cache + TTFT + speed), full (all fields including turns & reasoning ratio, default), or custom (pick any combination of sections below). / 选择状态栏精简度：minimal 极简（仅速率或用量）、standard 日常（不含回合数）、full 完整（默认显示全部指标含推理占比）、custom 自定义（自由组合下方字段）。",
+        "type": "string",
+        "enum": [
+          "minimal",
+          "standard",
+          "full",
+          "custom"
+        ],
+        "default": "full"
+      },
+      {
+        "key": "statusBarSections",
+        "title": "Custom Status Bar Sections / 自定义状态栏显示项",
+        "description": "Comma-separated list of sections shown when statusBarPreset is custom: tokens, cache, reasoning, turns, ttft, speed. / 当档位为 custom 时生效，以逗号分隔选择状态栏要显示的项：tokens, cache, reasoning, turns, ttft, speed。",
+        "type": "string",
+        "default": "tokens,cache,reasoning,turns,ttft,speed"
       },
       {
         "key": "showAgentPrefix",

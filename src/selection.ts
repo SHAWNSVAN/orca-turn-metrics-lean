@@ -182,6 +182,25 @@ function findByCandidateIds(
   return null
 }
 
+function sessionActivityTs(s: SessionMetrics): number {
+  const turnTs = Math.max(s.latestTurn?.endedAt || 0, s.latestTurn?.startedAt || 0)
+  return Math.max(s.updatedAt || 0, turnTs)
+}
+
+function pickMostRecent(list: SessionMetrics[]): SessionMetrics | null {
+  if (!list.length) return null
+  let best = list[0]
+  let bestTs = sessionActivityTs(best)
+  for (let i = 1; i < list.length; i++) {
+    const ts = sessionActivityTs(list[i])
+    if (ts > bestTs) {
+      best = list[i]
+      bestTs = ts
+    }
+  }
+  return best
+}
+
 export function pickActiveSession(
   sessions: SessionMetrics[],
   opts: PickSessionOptions
@@ -262,11 +281,11 @@ export function pickActiveSession(
   }
 
   // 5. Running session in the focused workspace
-  const focusedRunning = sessions.find((s) => s.running && matchesFocus(s))
+  const focusedRunning = pickMostRecent(sessions.filter((s) => s.running && matchesFocus(s)))
   if (focusedRunning) return { session: focusedRunning, followMode: 'workspace-active' }
 
   // 6. Most recent session in the focused workspace (beats background running in other workspaces)
-  const focusedRecent = sessions.find((s) => matchesFocus(s))
+  const focusedRecent = pickMostRecent(sessions.filter((s) => matchesFocus(s)))
   if (focusedRecent) return { session: focusedRecent, followMode: 'workspace-recent' }
 
   // 7. Focused workspace has no matching sessions yet: never leak another workspace's metrics.

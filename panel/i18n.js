@@ -124,7 +124,24 @@
       scopeSession: '会话累计',
       scopeTurn: '最近回合',
       scopeContext: '当前上下文',
+      presetTitle: '状态栏显示档位（极简 / 日常 / 完整 / 自定义）',
+      presetMinimal: '极简',
+      presetStandard: '日常',
+      presetFull: '完整',
+      presetCustom: '自定义',
+      sectionCtrlTitle: '自由勾选状态栏显示项（点击任意项自动切换为自定义）',
+      secTokens: 'Tokens',
+      secCache: '缓存',
+      secReasoning: '推理占比',
+      secTurns: '回合',
+      secTtft: 'TTFT',
+      secSpeed: '速率',
+      minOneSectionHint: '至少保留一个状态栏指标',
+      reasoningNotLogged: '该会话未单独上报思考 Token',
+      reasoningNotLoggedTitle: '本会话未记录到独立的非零思考 Token（可能本次思考为 0，或该工具/模型未单独上报），插件不会凭空估算。',
       prefixLabel: '状态栏加 Agent 前缀',
+      ttftTooltip: '首字延迟（TTFT）：从发起请求到收到首个可见回复文本的耗时（仅在日志包含时间戳时统计）',
+      tpsTooltip: '生成速率（tok/s）：按实际生成窗口计算输出 Token（含日志记录的思考 Token）；极短回合因日志时间粒度过粗显示为 --',
       waitingSession: '等待会话数据…',
       noRecentSession: '暂未检测到近期会话',
       newChatPill: '新对话',
@@ -153,7 +170,9 @@
       chFieldWindowPlaceholder: '0 = 按模型自动',
       chEditorHint: '窗口 0 = 按模型自动（DeepSeek 60m · Gemini 10m · 其余 5m）· 阈值 0 = 关闭',
       chSaveBtn: '保存',
-      chResetBtn: '默认'
+      chResetBtn: '默认',
+      settingsSaveFailed: '保存设置失败，已恢复原设置，请重试',
+      settingsSavePartialFailed: '部分设置已写入且回滚失败，请核对当前生效值'
     },
     en: {
       htmlLang: 'en',
@@ -246,7 +265,24 @@
       scopeSession: 'Session',
       scopeTurn: 'Last Turn',
       scopeContext: 'Context',
+      presetTitle: 'Status bar display preset (Minimal / Standard / Full / Custom)',
+      presetMinimal: 'Minimal',
+      presetStandard: 'Standard',
+      presetFull: 'Full',
+      presetCustom: 'Custom',
+      sectionCtrlTitle: 'Toggle status bar sections (clicking any item switches to Custom)',
+      secTokens: 'Tokens',
+      secCache: 'Cache',
+      secReasoning: 'Reasoning',
+      secTurns: 'Turns',
+      secTtft: 'TTFT',
+      secSpeed: 'Speed',
+      minOneSectionHint: 'Keep at least one status bar section active',
+      reasoningNotLogged: 'Reasoning tokens not logged',
+      reasoningNotLoggedTitle: 'No separate non-zero reasoning tokens logged for this session (may be 0 or not reported separately by this agent/model); no estimate is fabricated.',
       prefixLabel: 'Agent prefix in status bar',
+      ttftTooltip: 'Time to First Token (TTFT): latency from request start to first visible response text when logged',
+      tpsTooltip: 'Generation speed (tok/s): output tokens (including logged reasoning) over active generation window; very short turns show --',
       waitingSession: 'Waiting for session data…',
       noRecentSession: 'No recent session detected',
       newChatPill: 'New Chat',
@@ -275,7 +311,9 @@
       chFieldWindowPlaceholder: '0 = auto by model',
       chEditorHint: 'Window 0 = auto by model (DeepSeek 60m · Gemini 10m · others 5m) · 0k = off',
       chSaveBtn: 'Save',
-      chResetBtn: 'Reset'
+      chResetBtn: 'Reset',
+      settingsSaveFailed: 'Failed to save setting. Previous values restored — please try again.',
+      settingsSavePartialFailed: 'Only part of the setting saved and rollback failed — please check active values.'
     }
   }
 
@@ -521,13 +559,13 @@
   function formatCacheResend(status, tokensStr, lang) {
     if (status === 'running') {
       return lang === 'en'
-        ? `Current context ${tokensStr} tokens (reuses cache while active)`
-        : `当前上下文 ${tokensStr} tokens（继续聊可直接复用缓存）`
+        ? `Est. prompt resend ${tokensStr} tokens (reuses cache while active)`
+        : `预计复用量 ${tokensStr} tokens（继续聊可直接复用缓存）`
     }
     if (status === 'warm') {
       return lang === 'en'
-        ? `Current context ${tokensStr} tokens (reply soon to keep cache)`
-        : `当前上下文 ${tokensStr} tokens（趁热续聊省额度）`
+        ? `Est. prompt resend ${tokensStr} tokens (reply soon to keep cache)`
+        : `预计复用量 ${tokensStr} tokens（趁热续聊省额度）`
     }
     if (status === 'expiring') {
       return lang === 'en'
@@ -570,6 +608,26 @@
     return lang === 'en'
       ? `${count} prompt cache ${plural(count, 'miss', 'misses')} detected in recent turns (~${totalTokensStr} tokens recomputed)`
       : `近期回合中发生了 ${count} 次缓存失效，累计重算约 ${totalTokensStr} tokens`
+  }
+
+  function formatReasoningSummary(tokensStr, pct, lang) {
+    return lang === 'en' ? `Reasoning ${tokensStr} (${pct}%)` : `含思考 ${tokensStr} (${pct}%)`
+  }
+
+  function formatReasoningSummaryTitle(tokensStr, outputStr, pct, lang) {
+    return lang === 'en'
+      ? `Logged reasoning tokens: ${tokensStr} (${pct}% of ${outputStr} total output)`
+      : `日志记录的思考 Token：${tokensStr}（占总输出 ${outputStr} 的 ${pct}%）`
+  }
+
+  function formatTurnReasoningBadge(tokensStr, pct, lang) {
+    return lang === 'en' ? `Reasoning ${tokensStr} (${pct}%)` : `思考 ${tokensStr} (${pct}%)`
+  }
+
+  function formatTurnReasoningTitle(tokensStr, outputStr, pct, lang) {
+    return lang === 'en'
+      ? `Logged reasoning tokens on this turn: ${tokensStr} (${pct}% of ${outputStr} output)`
+      : `本轮日志记录的思考 Token：${tokensStr}（占本轮输出 ${outputStr} 的 ${pct}%）`
   }
 
   function translateProjectName(projectKey, projectName, lang) {
@@ -626,6 +684,10 @@
     formatTurnColdTitle,
     formatTurnMissSummary,
     formatTurnMissSummaryTitle,
+    formatReasoningSummary,
+    formatReasoningSummaryTitle,
+    formatTurnReasoningBadge,
+    formatTurnReasoningTitle,
     translateProjectName,
     translateModelName,
     translateSessionTitle

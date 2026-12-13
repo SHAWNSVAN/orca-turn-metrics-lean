@@ -55,9 +55,9 @@ function makeSession(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
       input: 12_000,
       cached: 180_000,
       cacheWrite: 15_000,
-      output: 4_500,
+      output: 12_500,
       reasoning: 8_000,
-      totalTokens: 211_500,
+      totalTokens: 219_500,
       cachePct: 87
     },
     latestTurn: {
@@ -68,7 +68,7 @@ function makeSession(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
       input: 1_200,
       cached: 58_000,
       cacheWrite: 1_500,
-      output: 1_000,
+      output: 4_500,
       reasoning: 3_500,
       ttftMs: 1100,
       genMs: 2500,
@@ -80,9 +80,9 @@ function makeSession(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
       input: 1_200,
       cached: 58_000,
       cacheWrite: 1_500,
-      output: 1_000,
+      output: 4_500,
       reasoning: 3_500,
-      totalTokens: 61_700,
+      totalTokens: 65_200,
       cachePct: 96
     },
     avgTps: 85.4,
@@ -195,7 +195,7 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
 
   const zeroCtx = computeCacheHealth(
     makeSession({
-      latestContext: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 5000, totalTokens: 0, cachePct: 0 }
+      latestContext: { input: 0, cached: 0, cacheWrite: 0, output: 5000, reasoning: 5000, totalTokens: 5000, cachePct: 0 }
     }),
     { nowMs: t0 + 60_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
   )
@@ -920,7 +920,7 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.match(getEl('chStatusText').textContent, /Cache Warm · ~3m 12s left/)
     assert.equal(getEl('chTtlNote').textContent, 'Est. 5m · 50k')
     assert.match(getEl('chConfigBtn').title, /local logs/)
-    assert.match(getEl('chResendText').textContent, /Current context 61\.7k tokens \(reply soon to keep cache\)/)
+    assert.match(getEl('chResendText').textContent, /Est\. prompt resend 61\.7k tokens \(reply soon to keep cache\)/)
     assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
     assert.equal(getEl('chAdviceBanner').style.display, 'none')
 
@@ -964,7 +964,7 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.equal(getEl('chTtlNote').textContent, '自动 10m · 阈值 120k')
     assert.match(getEl('chConfigBtn').title, /模型厂家 Gemini 自动采用 10 分钟保鲜估算/)
     assert.match(getEl('chConfigBtn').title, /本机真实日志/)
-    assert.match(getEl('chResendText').textContent, /当前上下文 61\.7k tokens（继续聊可直接复用缓存）/)
+    assert.match(getEl('chResendText').textContent, /预计复用量 61\.7k tokens（继续聊可直接复用缓存）/)
     assert.match(getEl('chCostText').textContent, /命中约 <\$0\.01 · 过期重算约 \$0\.08/)
 
     // 3b-2. DeepSeek 60m Auto badge + tooltip in ZH & EN

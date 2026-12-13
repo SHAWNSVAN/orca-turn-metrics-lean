@@ -20,6 +20,47 @@ const SOURCE_LABELS = {
 }
 
 const THEME_ORDER = ['auto', 'light', 'dark']
+const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+const PRESET_STATUS_BAR_SECTIONS = {
+  minimal: ['speed'],
+  standard: ['tokens', 'cache', 'ttft', 'speed'],
+  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+}
+
+function normalizeStatusBarPresetUi(preset) {
+  if (preset === 'minimal' || preset === 'standard' || preset === 'full' || preset === 'custom') {
+    return preset
+  }
+  return 'full'
+}
+
+function normalizeStatusBarSectionsUi(raw) {
+  if (raw === undefined || raw === null) return [...STATUS_BAR_SECTIONS]
+  const allowed = new Set(STATUS_BAR_SECTIONS)
+  const picked = new Set()
+  const list = Array.isArray(raw)
+    ? raw.map((s) => String(s || '').trim().toLowerCase())
+    : typeof raw === 'string'
+      ? raw.split(/[,\s|]+/).map((s) => s.trim().toLowerCase())
+      : []
+  for (const item of list) {
+    if (allowed.has(item)) picked.add(item)
+  }
+  const ordered = STATUS_BAR_SECTIONS.filter((s) => picked.has(s))
+  return ordered.length > 0 ? ordered : ['tokens', 'speed']
+}
+
+function resolveEffectiveSectionsUi(preset, customSections) {
+  if (preset === 'custom') return normalizeStatusBarSectionsUi(customSections)
+  return [...(PRESET_STATUS_BAR_SECTIONS[preset] || PRESET_STATUS_BAR_SECTIONS.full)]
+}
+
+function isPartialSettingsWriteError(err) {
+  if (!err) return false
+  if (err.code === 'PARTIAL_SETTINGS_WRITE' || err.partialWrite === true) return true
+  const msg = typeof err === 'string' ? err : err.message || String(err)
+  return msg.includes('PARTIAL_SETTINGS_WRITE')
+}
 const THEME_SVGS = {
   auto: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11a5.5 5.5 0 0 0 0-11z" fill="currentColor" stroke="none"/></svg>',
   light: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>',
@@ -170,6 +211,14 @@ function calcCachePct(input, cached, cacheWrite = 0) {
   const denom = Math.max(0, input) + Math.max(0, cached) + Math.max(0, cacheWrite)
   if (denom <= 0) return 0
   return Math.min(100, Math.max(0, Math.round((Math.max(0, cached) / denom) * 100)))
+}
+
+function calcReasoningPct(output, reasoning) {
+  const r = Math.max(0, Number.isFinite(reasoning) ? reasoning : 0)
+  if (r <= 0) return 0
+  const o = Math.max(r, Number.isFinite(output) ? output : 0)
+  if (o <= 0) return 0
+  return Math.min(100, Math.max(0, Math.round((r / o) * 100)))
 }
 
 function pickScope(session, scope) {
@@ -559,7 +608,19 @@ let heatmapMonthSpans = []
 let heatmapDidDrag = false
 let historyReqSeq = 0
 let langReqSeq = 0
+let configMutationSeq = 0
+let lastAppliedStateSeq = 0
 let pendingLangPref = null
+let settingsNoticeTimer = null
+let settingsNoticeVisible = false
+let settingsNoticeKey = 'settingsSaveFailed'
+let chEditorErrorVisible = false
+let chEditorErrorKey = 'settingsSaveFailed'
+let currentEffectiveSections = [...STATUS_BAR_SECTIONS]
+let sectionMutationSeq = 0
+let pendingSectionMutations = 0
+let optimisticPreset = null
+let optimisticCustomSections = null
 let launchNoBrowserActive = false
 let colorCanvasCtx = null
 let themeObserver = null
@@ -799,6 +860,45 @@ function applyStaticTranslations() {
   if (heroBar) {
     setTitleIfChanged(heroBar, d.heroBarTitle)
     setAttrIfChanged(heroBar, 'aria-label', d.heroBarAria)
+  }
+
+  const mTtft = el('mTtft')
+  if (mTtft) setTitleIfChanged(mTtft, d.ttftTooltip)
+  const mTps = el('mTps')
+  if (mTps) setTitleIfChanged(mTps, d.tpsTooltip)
+  const sAvgEl = el('sAvg')
+  if (sAvgEl) {
+    setTitleIfChanged(sAvgEl, lastState?.active ? `${d.ttftTooltip}\n${d.tpsTooltip}` : '')
+  }
+
+  const noticeEl = el('settingsNotice')
+  if (noticeEl && settingsNoticeVisible) {
+    setTextIfChanged(noticeEl, d[settingsNoticeKey] || d.settingsSaveFailed)
+  }
+  const chErrEl = el('chEditorError')
+  if (chErrEl && chEditorErrorVisible) {
+    setTextIfChanged(chErrEl, d[chEditorErrorKey] || d.settingsSaveFailed)
+  }
+
+  const presetCtrl = el('presetCtrl')
+  if (presetCtrl) {
+    setTitleIfChanged(presetCtrl, d.presetTitle)
+    setAttrIfChanged(presetCtrl, 'aria-label', d.presetTitle)
+  }
+
+  const sectionCtrl = el('sectionCtrl')
+  if (sectionCtrl) {
+    setTitleIfChanged(sectionCtrl, d.sectionCtrlTitle)
+    setAttrIfChanged(sectionCtrl, 'aria-label', d.sectionCtrlTitle)
+    const displayPreset =
+      pendingSectionMutations > 0 && optimisticPreset
+        ? optimisticPreset
+        : normalizeStatusBarPresetUi(lastState?.config?.statusBarPreset)
+    const displaySections =
+      pendingSectionMutations > 0 && optimisticCustomSections
+        ? optimisticCustomSections
+        : lastState?.config?.statusBarSections
+    syncSectionPills(displayPreset, displaySections, activeLang)
   }
 
   const mainTabs = el('mainTabs')
@@ -2062,8 +2162,63 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   return live
 }
 
+function showSettingsNotice(errOrMsg) {
+  const d = I18N.dict(activeLang)
+  const key = isPartialSettingsWriteError(errOrMsg)
+    ? 'settingsSavePartialFailed'
+    : 'settingsSaveFailed'
+  settingsNoticeKey = key
+  const text =
+    typeof errOrMsg === 'string' && !errOrMsg.includes('PARTIAL_SETTINGS_WRITE')
+      ? errOrMsg
+      : d[key]
+  const noticeEl = el('settingsNotice')
+  settingsNoticeVisible = true
+  if (noticeEl) {
+    setTextIfChanged(noticeEl, text)
+    setStylePropIfChanged(noticeEl, 'display', 'block')
+  }
+  if (settingsNoticeTimer) clearTimeout(settingsNoticeTimer)
+  settingsNoticeTimer = setTimeout(() => {
+    settingsNoticeTimer = null
+    clearSettingsNotice()
+  }, 4000)
+}
+
+function clearSettingsNotice() {
+  settingsNoticeVisible = false
+  settingsNoticeKey = 'settingsSaveFailed'
+  if (settingsNoticeTimer) {
+    clearTimeout(settingsNoticeTimer)
+    settingsNoticeTimer = null
+  }
+  const noticeEl = el('settingsNotice')
+  if (noticeEl) {
+    setStylePropIfChanged(noticeEl, 'display', 'none')
+    setTextIfChanged(noticeEl, '')
+  }
+}
+
+function setChEditorError(visible, err) {
+  chEditorErrorVisible = Boolean(visible)
+  chEditorErrorKey = isPartialSettingsWriteError(err)
+    ? 'settingsSavePartialFailed'
+    : 'settingsSaveFailed'
+  const errEl = el('chEditorError')
+  if (!errEl) return
+  if (chEditorErrorVisible) {
+    const d = I18N.dict(activeLang)
+    setTextIfChanged(errEl, d[chEditorErrorKey] || d.settingsSaveFailed)
+    setStylePropIfChanged(errEl, 'display', 'block')
+  } else {
+    setStylePropIfChanged(errEl, 'display', 'none')
+    setTextIfChanged(errEl, '')
+  }
+}
+
 function setChConfigEditorOpen(open) {
   chConfigOpen = Boolean(open)
+  setChEditorError(false)
   const editor = el('chConfigEditor')
   const btn = el('chConfigBtn')
   if (editor) setStylePropIfChanged(editor, 'display', chConfigOpen ? 'flex' : 'none')
@@ -2107,13 +2262,25 @@ async function saveChConfigEditor(resetToDefaults = false) {
     nextCompact = Number.isFinite(parsedC) ? Math.min(2000, Math.max(0, Math.round(parsedC))) : 120
     nextTtl = Number.isFinite(parsedT) ? Math.min(1440, Math.max(0, Math.round(parsedT))) : 0
   }
-  setChConfigEditorOpen(false)
-  if (!bridge.canRequest()) return
-  const next = await bridge.request('setCacheExpiryConfig', {
-    compactRecommendK: nextCompact,
-    cacheTtlMinutes: nextTtl
-  })
-  if (next) render(next, { immediate: true })
+  if (!bridge.canRequest()) {
+    setChConfigEditorOpen(false)
+    return
+  }
+  const seq = ++configMutationSeq
+  setChEditorError(false)
+  try {
+    const next = await bridge.request('setCacheExpiryConfig', {
+      compactRecommendK: nextCompact,
+      cacheTtlMinutes: nextTtl
+    })
+    clearSettingsNotice()
+    setChConfigEditorOpen(false)
+    if (seq === configMutationSeq && next) render(next, { immediate: true })
+  } catch (err) {
+    // Keep editor open with user's edited input values preserved and show clear bilingual error notice
+    setChEditorError(true, err)
+    showSettingsNotice(err)
+  }
 }
 
 function stopCacheHealthTimer() {
@@ -2175,11 +2342,15 @@ function createTurnRowEl() {
   const tokVal = document.createElement('span')
   const cacheSpan = document.createElement('span')
   cacheSpan.className = 'muted'
+  const reasBadge = document.createElement('span')
+  reasBadge.className = 'turn-reas-badge'
+  reasBadge.style.display = 'none'
   const coldBadge = document.createElement('span')
   coldBadge.className = 'turn-cold-badge'
   coldBadge.style.display = 'none'
   tokWrap.appendChild(tokVal)
   tokWrap.appendChild(cacheSpan)
+  tokWrap.appendChild(reasBadge)
   tokWrap.appendChild(coldBadge)
 
   const ttftSpan = document.createElement('span')
@@ -2192,7 +2363,7 @@ function createTurnRowEl() {
   row.appendChild(ttftSpan)
   row.appendChild(tpsSpan)
 
-  row._refs = { liveDot, idxText, tokVal, cacheSpan, coldBadge, ttftSpan, tpsSpan }
+  row._refs = { liveDot, idxText, tokVal, cacheSpan, reasBadge, coldBadge, ttftSpan, tpsSpan }
   return row
 }
 
@@ -2253,6 +2424,17 @@ function renderTurns(session, d) {
       setTextIfChanged(r.idxText, `#${t.turnIndex}`)
       setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
       setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+      const turnReas = Math.max(0, t.reasoning || 0)
+      if (turnReas > 0) {
+        const rp = calcReasoningPct(t.output, turnReas)
+        const reasStr = fmtTokens(turnReas)
+        const outStr = fmtTokens(Math.max(t.output || 0, turnReas))
+        setStylePropIfChanged(r.reasBadge, 'display', 'inline-flex')
+        setTextIfChanged(r.reasBadge, I18N.formatTurnReasoningBadge(reasStr, rp, activeLang))
+        setTitleIfChanged(r.reasBadge, I18N.formatTurnReasoningTitle(reasStr, outStr, rp, activeLang))
+      } else {
+        setStylePropIfChanged(r.reasBadge, 'display', 'none')
+      }
       if (hasColdMiss) {
         const expStr = fmtTokens(t.cacheExpiredTokens)
         setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
@@ -2262,7 +2444,9 @@ function renderTurns(session, d) {
         setStylePropIfChanged(r.coldBadge, 'display', 'none')
       }
       setTextIfChanged(r.ttftSpan, fmtTtft(t.ttftMs))
+      setTitleIfChanged(r.ttftSpan, d.ttftTooltip)
       setTextIfChanged(r.tpsSpan, fmtTps(t.tps, t.live))
+      setTitleIfChanged(r.tpsSpan, d.tpsTooltip)
     }
   )
 }
@@ -2356,7 +2540,7 @@ function renderSessions(sessions, selectedKey, d) {
         fmtTokens(item.totals.totalTokens),
         item.totals.cachePct,
         item.turnCount,
-        fmtTps(item.latestTurn?.tps ?? item.avgTps, Boolean(item.latestTurn?.live)),
+        fmtTps(item.latestTurn ? item.latestTurn.tps : item.avgTps, Boolean(item.latestTurn?.live)),
         activeLang
       )
       setTextIfChanged(r.metaEl, metaLine)
@@ -2395,8 +2579,39 @@ function syncModeButtons(cfg) {
   if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
 }
 
+function syncSectionPills(preset, customSections, lang) {
+  const activeSections = resolveEffectiveSectionsUi(preset, customSections)
+  currentEffectiveSections = activeSections
+  const sectionCtrl = el('sectionCtrl')
+  if (!sectionCtrl) return
+  const d = I18N.dict(lang || activeLang)
+  const activeSet = new Set(activeSections)
+  for (const btn of sectionCtrl.querySelectorAll('button')) {
+    const sec = btn.dataset?.section
+    if (!sec) continue
+    const isOn = activeSet.has(sec)
+    const isLastActive = isOn && activeSections.length <= 1
+    btn.classList.toggle('on', isOn)
+    btn.classList.toggle('is-locked', isLastActive)
+    setAttrIfChanged(btn, 'aria-pressed', isOn ? 'true' : 'false')
+    setAttrIfChanged(btn, 'aria-disabled', isLastActive ? 'true' : 'false')
+    setTitleIfChanged(btn, isLastActive ? d.minOneSectionHint : '')
+  }
+}
+
 function render(state, opts = {}) {
   if (!state) return
+  if (
+    !opts.forceStateSeq &&
+    typeof state.stateSeq === 'number' &&
+    state.stateSeq > 0 &&
+    state.stateSeq < lastAppliedStateSeq
+  ) {
+    return
+  }
+  if (typeof state.stateSeq === 'number' && state.stateSeq > lastAppliedStateSeq) {
+    lastAppliedStateSeq = state.stateSeq
+  }
   lastState = state
   setLiveSkeletonState(false)
 
@@ -2459,6 +2674,24 @@ function render(state, opts = {}) {
     btn.classList.toggle('on', btn.dataset.scope === scope)
   }
 
+  const holdOptimisticPreset =
+    pendingSectionMutations > 0 && optimisticPreset !== null && !opts.clearOptimisticSections
+  const holdOptimisticCustom =
+    pendingSectionMutations > 0 && optimisticCustomSections !== null && !opts.clearOptimisticSections
+  const preset = holdOptimisticPreset
+    ? optimisticPreset
+    : normalizeStatusBarPresetUi(state.config?.statusBarPreset)
+  const sectionsForUi = holdOptimisticCustom
+    ? optimisticCustomSections
+    : state.config?.statusBarSections
+  const presetCtrl = el('presetCtrl')
+  if (presetCtrl) {
+    for (const btn of presetCtrl.querySelectorAll('button')) {
+      btn.classList.toggle('on', btn.dataset.preset === preset)
+    }
+  }
+  syncSectionPills(preset, sectionsForUi, lang)
+
   const { tokens, cachePct } = pickScope(s, scope)
   const heroDuration = 260
   tweener.setNumber('mTokens', el('mTokens'), tokens, (v) => `${fmtTokens(v)} tokens`, {
@@ -2500,7 +2733,7 @@ function render(state, opts = {}) {
     { duration: heroDuration, immediate }
   )
 
-  const ttftVal = s?.latestTurn?.ttftMs ?? s?.avgTtftMs ?? null
+  const ttftVal = s ? (s.latestTurn ? s.latestTurn.ttftMs : s.avgTtftMs) ?? null : null
   tweener.setNumber('mTtft', el('mTtft'), ttftVal, (v) => fmtTtft(v), {
     duration: heroDuration,
     immediate,
@@ -2508,7 +2741,7 @@ function render(state, opts = {}) {
     fallback: 'TTFT --'
   })
 
-  const tpsVal = s?.latestTurn?.tps ?? s?.avgTps ?? null
+  const tpsVal = s ? (s.latestTurn ? s.latestTurn.tps : s.avgTps) ?? null : null
   const tpsLive = Boolean(s?.latestTurn?.live)
   tweener.setNumber(
     'mTps',
@@ -2551,11 +2784,38 @@ function render(state, opts = {}) {
       duration: 260,
       immediate
     })
+    const sReasoningEl = el('sReasoning')
+    const sessReas = Math.max(0, s.totals.reasoning || 0)
+    if (sReasoningEl) {
+      if (sessReas > 0) {
+        const reasPct = calcReasoningPct(s.totals.output, sessReas)
+        const reasStr = fmtTokens(sessReas)
+        const outStr = fmtTokens(Math.max(s.totals.output || 0, sessReas))
+        setStylePropIfChanged(sReasoningEl, 'display', 'block')
+        sReasoningEl.classList.remove('is-unreported')
+        setTextIfChanged(sReasoningEl, I18N.formatReasoningSummary(reasStr, reasPct, lang))
+        setTitleIfChanged(
+          sReasoningEl,
+          I18N.formatReasoningSummaryTitle(reasStr, outStr, reasPct, lang)
+        )
+      } else if ((s.totals.output || 0) > 0 || (s.turnCount || 0) > 0) {
+        setStylePropIfChanged(sReasoningEl, 'display', 'block')
+        sReasoningEl.classList.add('is-unreported')
+        setTextIfChanged(sReasoningEl, d.reasoningNotLogged)
+        setTitleIfChanged(sReasoningEl, d.reasoningNotLoggedTitle)
+      } else {
+        setStylePropIfChanged(sReasoningEl, 'display', 'none')
+        sReasoningEl.classList.remove('is-unreported')
+        setTextIfChanged(sReasoningEl, '')
+        setTitleIfChanged(sReasoningEl, '')
+      }
+    }
 
     setTextIfChanged(
       el('sAvg'),
       `${fmtTtft(s.avgTtftMs).replace('TTFT ', '')} · ${fmtTps(s.avgTps)}`
     )
+    setTitleIfChanged(el('sAvg'), `${d.ttftTooltip}\n${d.tpsTooltip}`)
     setTextIfChanged(
       el('turnSummary'),
       I18N.formatTurnSummary(s.turns.length, s.turnCount, lang)
@@ -2584,7 +2844,15 @@ function render(state, opts = {}) {
     tweener.setNumber('sInput', el('sInput'), 0, () => '0', { immediate: true })
     tweener.setNumber('sCached', el('sCached'), 0, () => '0', { immediate: true })
     tweener.setNumber('sOutput', el('sOutput'), 0, () => '0', { immediate: true })
+    const sReasoningEmpty = el('sReasoning')
+    if (sReasoningEmpty) {
+      setStylePropIfChanged(sReasoningEmpty, 'display', 'none')
+      sReasoningEmpty.classList.remove('is-unreported')
+      setTextIfChanged(sReasoningEmpty, '')
+      setTitleIfChanged(sReasoningEmpty, '')
+    }
     setTextIfChanged(el('sAvg'), '--')
+    setTitleIfChanged(el('sAvg'), '')
     setTextIfChanged(el('turnSummary'), '')
     renderTurns(null, d)
   }
@@ -2722,6 +2990,10 @@ function disposePanel() {
   if (revealCleanupTimer) {
     clearTimeout(revealCleanupTimer)
     revealCleanupTimer = null
+  }
+  if (settingsNoticeTimer) {
+    clearTimeout(settingsNoticeTimer)
+    settingsNoticeTimer = null
   }
   closeSseSource()
   for (const fn of cleanupCallbacks) {
@@ -2887,8 +3159,17 @@ async function init() {
   el('popoverModeBtn').addEventListener('click', async () => {
     if (!bridge.canRequest()) return
     const nextMode = currentClickMode === 'popover' ? 'sidebar' : 'popover'
-    const next = await bridge.request('setClickOpenMode', { mode: nextMode })
-    render(next)
+    const seq = ++configMutationSeq
+    try {
+      const next = await bridge.request('setClickOpenMode', { mode: nextMode })
+      clearSettingsNotice()
+      if (seq === configMutationSeq && next) render(next)
+    } catch (err) {
+      showSettingsNotice(err)
+      if (seq === configMutationSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+      }
+    }
   })
 
   el('refreshBtn').addEventListener('click', async () => {
@@ -2943,12 +3224,150 @@ async function init() {
   el('scopeCtrl').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('button[data-scope]')
     if (!btn || !bridge.canRequest()) return
-    render(await bridge.request('setScope', { scope: btn.dataset.scope }))
+    const nextScope = btn.dataset.scope
+    const seq = ++configMutationSeq
+    for (const b of el('scopeCtrl').querySelectorAll('button')) {
+      b.classList.toggle('on', b.dataset.scope === nextScope)
+    }
+    try {
+      const updated = await bridge.request('setScope', { scope: nextScope })
+      clearSettingsNotice()
+      if (seq === configMutationSeq && updated) render(updated, { immediate: true })
+    } catch (err) {
+      showSettingsNotice(err)
+      if (seq === configMutationSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+      }
+    }
   })
+
+  const presetCtrlEl = el('presetCtrl')
+  if (presetCtrlEl) {
+    presetCtrlEl.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-preset]')
+      if (!btn || !bridge.canRequest()) return
+      const nextPreset = normalizeStatusBarPresetUi(btn.dataset.preset)
+      const seq = ++configMutationSeq
+      const secSeq = ++sectionMutationSeq
+      const customSectionsSource =
+        optimisticCustomSections || normalizeStatusBarSectionsUi(lastState?.config?.statusBarSections)
+      pendingSectionMutations++
+      optimisticPreset = nextPreset
+      for (const b of presetCtrlEl.querySelectorAll('button')) {
+        b.classList.toggle('on', b.dataset.preset === nextPreset)
+      }
+      syncSectionPills(nextPreset, customSectionsSource, activeLang)
+      try {
+        const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
+        clearSettingsNotice()
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticCustomSections = null
+        }
+        if (seq === configMutationSeq && secSeq === sectionMutationSeq && updated) {
+          render(updated, { immediate: true, clearOptimisticSections: true })
+        }
+      } catch (err) {
+        showSettingsNotice(err)
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticCustomSections = null
+          if (lastState) {
+            render(lastState, {
+              immediate: true,
+              preserveClockOffset: true,
+              forceStateSeq: true,
+              clearOptimisticSections: true
+            })
+          }
+        }
+      } finally {
+        pendingSectionMutations = Math.max(0, pendingSectionMutations - 1)
+        if (pendingSectionMutations === 0) {
+          optimisticPreset = null
+          optimisticCustomSections = null
+        }
+      }
+    })
+  }
+
+  const sectionCtrlEl = el('sectionCtrl')
+  if (sectionCtrlEl) {
+    sectionCtrlEl.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-section]')
+      if (!btn || !bridge.canRequest()) return
+      const targetSec = btn.dataset.section
+      if (!STATUS_BAR_SECTIONS.includes(targetSec)) return
+      const activeSet = new Set(currentEffectiveSections)
+      if (activeSet.has(targetSec)) {
+        if (activeSet.size <= 1) return
+        activeSet.delete(targetSec)
+      } else {
+        activeSet.add(targetSec)
+      }
+      const nextSections = STATUS_BAR_SECTIONS.filter((s) => activeSet.has(s))
+      const seq = ++configMutationSeq
+      const secSeq = ++sectionMutationSeq
+      pendingSectionMutations++
+      optimisticPreset = 'custom'
+      optimisticCustomSections = [...nextSections]
+      if (presetCtrlEl) {
+        for (const b of presetCtrlEl.querySelectorAll('button')) {
+          b.classList.toggle('on', b.dataset.preset === 'custom')
+        }
+      }
+      syncSectionPills('custom', nextSections, activeLang)
+      try {
+        const updated = await bridge.request('setStatusBarSections', {
+          preset: 'custom',
+          sections: nextSections
+        })
+        clearSettingsNotice()
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticCustomSections = null
+        }
+        if (seq === configMutationSeq && secSeq === sectionMutationSeq && updated) {
+          render(updated, { immediate: true, clearOptimisticSections: true })
+        }
+      } catch (err) {
+        showSettingsNotice(err)
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticCustomSections = null
+          if (lastState) {
+            render(lastState, {
+              immediate: true,
+              preserveClockOffset: true,
+              forceStateSeq: true,
+              clearOptimisticSections: true
+            })
+          }
+        }
+      } finally {
+        pendingSectionMutations = Math.max(0, pendingSectionMutations - 1)
+        if (pendingSectionMutations === 0) {
+          optimisticPreset = null
+          optimisticCustomSections = null
+        }
+      }
+    })
+  }
 
   el('prefixChk').addEventListener('change', async (ev) => {
     if (!bridge.canRequest()) return
-    render(await bridge.request('togglePrefix', { show: ev.target.checked }))
+    const nextShow = Boolean(ev.target.checked)
+    const seq = ++configMutationSeq
+    try {
+      const updated = await bridge.request('togglePrefix', { show: nextShow })
+      clearSettingsNotice()
+      if (seq === configMutationSeq && updated) render(updated, { immediate: true })
+    } catch (err) {
+      showSettingsNotice(err)
+      if (seq === configMutationSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+      }
+    }
   })
 
   const cacheAlertBtn = el('cacheAlertToggleBtn')
@@ -2956,8 +3375,17 @@ async function init() {
     cacheAlertBtn.addEventListener('click', async () => {
       if (!bridge.canRequest()) return
       const nextEnabled = !currentCacheAlertEnabled
-      const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
-      if (next) render(next, { immediate: true })
+      const seq = ++configMutationSeq
+      try {
+        const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
+        clearSettingsNotice()
+        if (seq === configMutationSeq && next) render(next, { immediate: true })
+      } catch (err) {
+        showSettingsNotice(err)
+        if (seq === configMutationSeq && lastState) {
+          render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+        }
+      }
     })
   }
 

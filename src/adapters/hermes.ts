@@ -3,14 +3,19 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  IncrementalJsonlCache,
+  LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normFsPath,
   normalizeModelName,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   statSafe,
   walkFiles,
+  type ExtraSessionTotals,
   type RawStep
 } from './common.ts'
 
@@ -265,10 +270,10 @@ function distributeByWeights(total: number, weights: number[]): number[] {
   return out
 }
 
-const hermesDbCache = new Map<
+const hermesDbCache = new LruCache<
   string,
   { sig: string; cachedAt: number; hasRunning: boolean; sessions: SessionMetrics[] }
->()
+>(32)
 
 export function scanHermesDb(
   dbPath: string,
@@ -283,10 +288,9 @@ export function scanHermesDb(
   const hit = hermesDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 10_000)) {
     const nowMs = Date.now()
-    return hit.sessions.map((s) => ({
-      ...s,
-      running: s.running && nowMs - s.updatedAt < 15_000
-    }))
+    return hit.sessions.map((s) =>
+      cloneSessionMetrics(s, s.running && nowMs - s.updatedAt < 15_000)!
+    )
   }
 
   const walSt = statSafe(`${dbPath}-wal`)
@@ -537,8 +541,10 @@ export function scanHermesDb(
 
       const steps: RawStep[] = [...msgSteps]
       let usedSyntheticWeights = false
+      let extraSessionTotals: ExtraSessionTotals | undefined
       if (steps.length > 0 && sessUsage.hasBreakdown) {
-        // Reconcile if session totals are strictly larger than recorded per-message sums
+        // Reconcile unattributed session totals without fabricating synthetic steps
+        // (preserves real per-turn reasoning attribution and real latestContext for cache health).
         const sumIn = steps.reduce((a, s) => a + s.input, 0)
         const sumCached = steps.reduce((a, s) => a + s.cached, 0)
         const sumWrite = steps.reduce((a, s) => a + s.cacheWrite, 0)
@@ -549,20 +555,14 @@ export function scanHermesDb(
         const remWrite = Math.max(0, sessUsage.cacheWrite - sumWrite)
         const remOut = Math.max(0, sessUsage.output - sumOut)
         const remReas = Math.max(0, sessUsage.reasoning - sumReas)
-        if (remIn + remCached + remWrite + remOut > 0) {
-          steps.push({
-            turnIndex: Math.max(1, effectiveTurnCount, steps[steps.length - 1].turnIndex),
-            startedAt: effectiveUpdatedAt || startedAt,
-            endedAt: effectiveUpdatedAt || startedAt,
-            model,
+        if (remIn + remCached + remWrite + remOut + remReas > 0) {
+          extraSessionTotals = {
             input: remIn,
             cached: remCached,
             cacheWrite: remWrite,
             output: remOut,
-            reasoning: remReas,
-            ttftMs: null,
-            durMs: null
-          })
+            reasoning: remReas
+          }
         }
       } else if (steps.length === 0 && sessUsage.hasBreakdown) {
         if (fallbackTurns.length > 0) {
@@ -640,7 +640,8 @@ export function scanHermesDb(
         running,
         turnCount: effectiveTurnCount,
         steps,
-        skipCacheExpiryDetection: usedSyntheticWeights
+        skipCacheExpiryDetection: usedSyntheticWeights,
+        extraSessionTotals
       })
       if (built) {
         out.push(built)
@@ -653,14 +654,13 @@ export function scanHermesDb(
     })
     const sliced = out.slice(0, limit)
 
-    if (hermesDbCache.size > 32) hermesDbCache.clear()
     hermesDbCache.set(cacheKey, {
       sig,
       cachedAt: Date.now(),
       hasRunning: sliced.some((s) => s.running),
       sessions: sliced
     })
-    return sliced.map((s) => ({ ...s }))
+    return sliced.map((s) => cloneSessionMetrics(s)!)
   } catch {
     return []
   } finally {
@@ -672,174 +672,240 @@ export function scanHermesDb(
   }
 }
 
-const hermesFileCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+interface HermesFileState {
+  sessionId: string
+  title: string
+  cwd?: string
+  branch?: string
+  model?: string
+  turnCount: number
+  maxMsgTs: number
+  prevTriggerTs: number
+  steps: RawStep[]
+}
+
+function createHermesFileState(filePath: string): HermesFileState {
+  return {
+    sessionId: path.basename(filePath).replace(/\.(jsonl|json)$/i, ''),
+    title: '',
+    turnCount: 0,
+    maxMsgTs: 0,
+    prevTriggerTs: 0,
+    steps: []
+  }
+}
+
+function cloneHermesFileState(state: HermesFileState): HermesFileState {
+  return {
+    ...state,
+    steps: [...state.steps]
+  }
+}
+
+function applyHermesMessage(
+  state: HermesFileState,
+  msg: Record<string, unknown>,
+  fallbackTs = 0
+): void {
+  const role = String(msg.role || msg.type || '').toLowerCase()
+  const ts = parseIsoMs(msg.timestamp) || parseIsoMs(msg.created_at) || fallbackTs
+  if (ts > state.maxMsgTs) state.maxMsgTs = ts
+
+  const msgCwd = extractCwdFromObj(msg)
+  if (msgCwd && !state.cwd) state.cwd = msgCwd
+  const msgBranch = extractBranchFromObj(msg)
+  if (msgBranch && !state.branch) state.branch = msgBranch
+
+  if (role === 'user') {
+    state.turnCount += 1
+    if (!state.title) {
+      const txt = firstText(msg.content)
+      if (txt) state.title = txt
+    }
+    if (ts > 0) state.prevTriggerTs = ts
+    return
+  }
+  if (role === 'tool') {
+    if (ts > 0) state.prevTriggerTs = ts
+    return
+  }
+  if (role !== 'assistant') return
+
+  const mModel = normalizeModelName(typeof msg.model === 'string' ? msg.model : undefined)
+  if (mModel) state.model = mModel
+
+  const usageObj = parseJsonObj(msg.usage) || parseJsonObj(msg.token_usage) || msg
+  const u = extractUsageFields(usageObj)
+  const rawTtft = num(msg.ttft_ms) || num(msg.ttftMs) || num(msg.first_token_ms)
+  const explicitDur = num(msg.duration_ms) || num(msg.durationMs) || num(msg.latency_ms)
+  const hopDur =
+    ts > 0 && state.prevTriggerTs > 0 && ts > state.prevTriggerTs && ts - state.prevTriggerTs <= 300_000
+      ? ts - state.prevTriggerTs
+      : null
+
+  if (u.hasBreakdown) {
+    state.steps.push({
+      turnIndex: Math.max(1, state.turnCount),
+      startedAt: state.prevTriggerTs || ts,
+      endedAt: ts || state.prevTriggerTs,
+      model: mModel || state.model,
+      input: u.input,
+      cached: u.cached,
+      cacheWrite: u.cacheWrite,
+      output: u.output,
+      reasoning: u.reasoning,
+      ttftMs: rawTtft > 0 ? rawTtft : null,
+      durMs: explicitDur > 0 ? explicitDur : hopDur
+    })
+  }
+  if (ts > 0) state.prevTriggerTs = ts
+}
+
+function feedHermesJsonlLine(state: HermesFileState, line: string): void {
+  const trimmed = line.trim()
+  if (!trimmed) return
+  const entry = parseJsonObj(trimmed)
+  if (!entry) return
+
+  const entryType = String(entry.type || '').toLowerCase()
+  if (entryType === 'session' || entryType === 'session_meta' || entryType === 'session_start') {
+    if (typeof entry.session_id === 'string' && entry.session_id.trim()) state.sessionId = entry.session_id.trim()
+    else if (typeof entry.id === 'string' && entry.id.trim()) state.sessionId = entry.id.trim()
+    if (typeof entry.title === 'string' && entry.title.trim()) state.title = entry.title.trim()
+    const c = extractCwdFromObj(entry)
+    if (c) state.cwd = c
+    const b = extractBranchFromObj(entry)
+    if (b) state.branch = b
+    const m = normalizeModelName(typeof entry.model === 'string' ? entry.model : undefined)
+    if (m) state.model = m
+    const ts = parseIsoMs(entry.timestamp || entry.started_at)
+    if (ts > 0) state.prevTriggerTs = ts
+    return
+  }
+
+  const nested = parseJsonObj(entry.message)
+  if (nested) {
+    applyHermesMessage(state, nested, parseIsoMs(entry.timestamp))
+  } else {
+    applyHermesMessage(state, entry)
+  }
+}
+
+const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetrics | null>({
+  maxEntries: 150,
+  createState: createHermesFileState,
+  cloneState: cloneHermesFileState,
+  feedLine: feedHermesJsonlLine,
+  buildResult: (state, _filePath, mtimeMs) => {
+    const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
+    const resolvedSteps = state.steps.map((s) =>
+      s.endedAt ? s : { ...s, endedAt: latestUpdated }
+    )
+    return buildSessionMetrics({
+      source: 'hermes',
+      sessionId: state.sessionId,
+      title: state.title || `Hermes ${state.sessionId.slice(0, 8)}`,
+      cwd: state.cwd,
+      branch: state.branch,
+      model: state.model,
+      updatedAt: latestUpdated,
+      running: Date.now() - latestUpdated < 10_000,
+      turnCount: state.turnCount,
+      steps: resolvedSteps
+    })
+  },
+  refreshHit: (session) =>
+    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 10_000 : undefined)
+})
+
+const hermesJsonCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+
+export function getHermesJsonlCacheStats(filePath: string) {
+  return hermesJsonlCache.getEntryStats(filePath)
+}
+
+export function clearHermesFileCaches(): void {
+  hermesJsonlCache.clear()
+  hermesJsonCache.clear()
+}
 
 export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+  if (!filePath.toLowerCase().endsWith('.json')) {
+    return hermesJsonlCache.parse(filePath, mtimeMs)
+  }
+
   const st = statSafe(filePath)
   if (!st) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
-  const hit = hermesFileCache.get(filePath)
+  const hit = hermesJsonCache.get(filePath)
   if (hit && hit.sig === sig) {
-    return hit.session
-      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 10_000 }
-      : null
+    return cloneSessionMetrics(
+      hit.session,
+      hit.session ? Date.now() - hit.session.updatedAt < 10_000 : undefined
+    )
   }
 
   let raw = ''
   try {
     raw = fs.readFileSync(filePath, 'utf8')
   } catch {
-    return hit?.session ?? null
+    return cloneSessionMetrics(hit?.session ?? null)
   }
 
-  let sessionId = path.basename(filePath).replace(/\.(jsonl|json)$/i, '')
-  let title = ''
-  let cwd: string | undefined
-  let branch: string | undefined
-  let model: string | undefined
-  let turnCount = 0
-  let latestUpdated = mtimeMs
-  let prevTriggerTs = 0
-  const steps: RawStep[] = []
+  const doc = parseJsonObj(raw)
+  if (!doc) return null
 
-  const processMessage = (msg: Record<string, unknown>, fallbackTs = 0) => {
-    const role = String(msg.role || msg.type || '').toLowerCase()
-    const ts = parseIsoMs(msg.timestamp) || parseIsoMs(msg.created_at) || fallbackTs
-    if (ts > latestUpdated) latestUpdated = ts
+  const state = createHermesFileState(filePath)
+  if (typeof doc.session_id === 'string' && doc.session_id.trim()) state.sessionId = doc.session_id.trim()
+  else if (typeof doc.id === 'string' && doc.id.trim()) state.sessionId = doc.id.trim()
+  if (typeof doc.title === 'string' && doc.title.trim()) state.title = doc.title.trim()
+  state.cwd = extractCwdFromObj(doc)
+  state.branch = extractBranchFromObj(doc)
+  state.model = normalizeModelName(typeof doc.model === 'string' ? doc.model : undefined)
+  state.prevTriggerTs = parseIsoMs(doc.started_at || doc.created_at)
 
-    const msgCwd = extractCwdFromObj(msg)
-    if (msgCwd && !cwd) cwd = msgCwd
-    const msgBranch = extractBranchFromObj(msg)
-    if (msgBranch && !branch) branch = msgBranch
+  const messages = Array.isArray(doc.messages) ? doc.messages : []
+  for (const item of messages) {
+    const m = parseJsonObj(item)
+    if (m) applyHermesMessage(state, m)
+  }
 
-    if (role === 'user') {
-      turnCount += 1
-      if (!title) {
-        const txt = firstText(msg.content)
-        if (txt) title = txt
-      }
-      if (ts > 0) prevTriggerTs = ts
-      return
-    }
-    if (role === 'tool') {
-      if (ts > 0) prevTriggerTs = ts
-      return
-    }
-    if (role !== 'assistant') return
-
-    const mModel = normalizeModelName(typeof msg.model === 'string' ? msg.model : undefined)
-    if (mModel) model = mModel
-
-    const usageObj = parseJsonObj(msg.usage) || parseJsonObj(msg.token_usage) || msg
-    const u = extractUsageFields(usageObj)
-    const rawTtft = num(msg.ttft_ms) || num(msg.ttftMs) || num(msg.first_token_ms)
-    const explicitDur = num(msg.duration_ms) || num(msg.durationMs) || num(msg.latency_ms)
-    const hopDur =
-      ts > 0 && prevTriggerTs > 0 && ts > prevTriggerTs && ts - prevTriggerTs <= 300_000
-        ? ts - prevTriggerTs
-        : null
-
-    if (u.hasBreakdown) {
-      steps.push({
-        turnIndex: Math.max(1, turnCount),
-        startedAt: prevTriggerTs || ts,
-        endedAt: ts || prevTriggerTs || mtimeMs,
-        model: mModel || model,
-        input: u.input,
-        cached: u.cached,
-        cacheWrite: u.cacheWrite,
-        output: u.output,
-        reasoning: u.reasoning,
-        ttftMs: rawTtft > 0 ? rawTtft : null,
-        durMs: explicitDur > 0 ? explicitDur : hopDur
+  const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
+  if (state.steps.length === 0) {
+    const docUsage = extractUsageFields(parseJsonObj(doc.usage) || parseJsonObj(doc.token_usage) || doc)
+    if (docUsage.hasBreakdown) {
+      state.steps.push({
+        turnIndex: Math.max(1, state.turnCount),
+        startedAt: state.prevTriggerTs || latestUpdated,
+        endedAt: latestUpdated || mtimeMs,
+        model: state.model,
+        input: docUsage.input,
+        cached: docUsage.cached,
+        cacheWrite: docUsage.cacheWrite,
+        output: docUsage.output,
+        reasoning: docUsage.reasoning,
+        ttftMs: null,
+        durMs: null
       })
     }
-    if (ts > 0) prevTriggerTs = ts
   }
 
-  if (filePath.toLowerCase().endsWith('.json')) {
-    const doc = parseJsonObj(raw)
-    if (!doc) return null
-    if (typeof doc.session_id === 'string' && doc.session_id.trim()) sessionId = doc.session_id.trim()
-    else if (typeof doc.id === 'string' && doc.id.trim()) sessionId = doc.id.trim()
-    if (typeof doc.title === 'string' && doc.title.trim()) title = doc.title.trim()
-    cwd = extractCwdFromObj(doc)
-    branch = extractBranchFromObj(doc)
-    model = normalizeModelName(typeof doc.model === 'string' ? doc.model : undefined)
-    prevTriggerTs = parseIsoMs(doc.started_at || doc.created_at)
-
-    const messages = Array.isArray(doc.messages) ? doc.messages : []
-    for (const item of messages) {
-      const m = parseJsonObj(item)
-      if (m) processMessage(m)
-    }
-
-    if (steps.length === 0) {
-      const docUsage = extractUsageFields(parseJsonObj(doc.usage) || parseJsonObj(doc.token_usage) || doc)
-      if (docUsage.hasBreakdown) {
-        steps.push({
-          turnIndex: Math.max(1, turnCount),
-          startedAt: prevTriggerTs || mtimeMs,
-          endedAt: latestUpdated || mtimeMs,
-          model,
-          input: docUsage.input,
-          cached: docUsage.cached,
-          cacheWrite: docUsage.cacheWrite,
-          output: docUsage.output,
-          reasoning: docUsage.reasoning,
-          ttftMs: null,
-          durMs: null
-        })
-      }
-    }
-  } else {
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      const entry = parseJsonObj(trimmed)
-      if (!entry) continue
-
-      const entryType = String(entry.type || '').toLowerCase()
-      if (entryType === 'session' || entryType === 'session_meta' || entryType === 'session_start') {
-        if (typeof entry.session_id === 'string' && entry.session_id.trim()) sessionId = entry.session_id.trim()
-        else if (typeof entry.id === 'string' && entry.id.trim()) sessionId = entry.id.trim()
-        if (typeof entry.title === 'string' && entry.title.trim()) title = entry.title.trim()
-        const c = extractCwdFromObj(entry)
-        if (c) cwd = c
-        const b = extractBranchFromObj(entry)
-        if (b) branch = b
-        const m = normalizeModelName(typeof entry.model === 'string' ? entry.model : undefined)
-        if (m) model = m
-        const ts = parseIsoMs(entry.timestamp || entry.started_at)
-        if (ts > 0) prevTriggerTs = ts
-        continue
-      }
-
-      const nested = parseJsonObj(entry.message)
-      if (nested) {
-        processMessage(nested, parseIsoMs(entry.timestamp))
-      } else {
-        processMessage(entry)
-      }
-    }
-  }
-
+  const resolvedSteps = state.steps.map((s) => (s.endedAt ? s : { ...s, endedAt: latestUpdated }))
   const session = buildSessionMetrics({
     source: 'hermes',
-    sessionId,
-    title: title || `Hermes ${sessionId.slice(0, 8)}`,
-    cwd,
-    branch,
-    model,
+    sessionId: state.sessionId,
+    title: state.title || `Hermes ${state.sessionId.slice(0, 8)}`,
+    cwd: state.cwd,
+    branch: state.branch,
+    model: state.model,
     updatedAt: latestUpdated,
     running: Date.now() - latestUpdated < 10_000,
-    turnCount,
-    steps
+    turnCount: state.turnCount,
+    steps: resolvedSteps
   })
 
-  if (hermesFileCache.size > 150) hermesFileCache.clear()
-  hermesFileCache.set(filePath, { sig, session })
-  return session ? { ...session } : null
+  hermesJsonCache.set(filePath, { sig, session })
+  return cloneSessionMetrics(session)
 }
 
 export function scanHermesSessions(

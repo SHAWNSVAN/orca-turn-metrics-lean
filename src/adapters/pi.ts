@@ -1,13 +1,14 @@
-import fs from 'node:fs'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  IncrementalJsonlCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
   parseIsoMs,
-  statSafe,
+  resolveEffectiveUpdatedAt,
   walkFiles,
   type RawStep
 } from './common.ts'
@@ -29,107 +30,130 @@ function firstText(content: unknown): string {
   return ''
 }
 
-const piCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+interface PiParseState {
+  sessionId: string
+  cwd?: string
+  title: string
+  turnCount: number
+  model?: string
+  lastEventTs: number
+  prevUserTs: number
+  steps: RawStep[]
+}
+
+function createPiState(filePath: string): PiParseState {
+  return {
+    sessionId: path.basename(filePath, '.jsonl'),
+    title: '',
+    turnCount: 0,
+    lastEventTs: 0,
+    prevUserTs: 0,
+    steps: []
+  }
+}
+
+function clonePiState(state: PiParseState): PiParseState {
+  return {
+    ...state,
+    steps: [...state.steps]
+  }
+}
+
+function feedPiLine(state: PiParseState, line: string): void {
+  const trimmed = line.trim()
+  if (!trimmed) return
+  let entry: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    entry = parsed as Record<string, unknown>
+  } catch {
+    return
+  }
+
+  if (entry.type === 'session' && typeof entry.cwd === 'string' && entry.cwd) {
+    state.cwd = entry.cwd
+    return
+  }
+  if (entry.type !== 'message') return
+  const msg = entry.message as Record<string, unknown> | undefined
+  if (!msg) return
+  const role = String(msg.role || '')
+  const at = parseIsoMs(msg.timestamp) || parseIsoMs(entry.timestamp)
+  if (at > state.lastEventTs) state.lastEventTs = at
+
+  if (role === 'user' || role === 'synthetic') {
+    state.turnCount++
+    if (!state.title) {
+      const txt = firstText(msg.content)
+      if (txt) state.title = txt
+    }
+    if (at) state.prevUserTs = at
+    return
+  }
+  if (role !== 'assistant') return
+
+  const usage = (msg.usage || {}) as Record<string, unknown>
+  const mModel = normalizeModelName(String(msg.model || ''))
+  if (mModel) state.model = mModel
+  // pi reports usage.output and usage.reasoning separately (additive-style)
+  const reasoning = Math.max(0, Number(usage.reasoning || 0))
+  const output = Math.max(0, Number(usage.output || 0)) + reasoning
+  const input = Math.max(0, Number(usage.input || 0))
+  const cached = Math.max(0, Number(usage.cacheRead || usage.cache_read || 0))
+  const cacheWrite = Math.max(0, Number(usage.cacheWrite || usage.cache_write || 0))
+  const durMs = typeof msg.durationMs === 'number' && msg.durationMs > 0 ? msg.durationMs : null
+
+  if (input + cached + output > 0) {
+    state.steps.push({
+      turnIndex: Math.max(1, state.turnCount),
+      startedAt: state.prevUserTs || at,
+      endedAt: at,
+      model: mModel,
+      input,
+      cached,
+      cacheWrite,
+      output,
+      reasoning,
+      ttftMs: null,
+      durMs
+    })
+  }
+}
+
+const piCache = new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
+  maxEntries: 150,
+  createState: createPiState,
+  cloneState: clonePiState,
+  feedLine: feedPiLine,
+  buildResult: (state, _filePath, mtimeMs) => {
+    const updatedAt = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.lastEventTs)
+    return buildSessionMetrics({
+      source: 'pi',
+      sessionId: state.sessionId,
+      title: state.title || `pi ${state.sessionId.slice(0, 8)}`,
+      cwd: state.cwd,
+      model: state.model,
+      updatedAt,
+      running: Date.now() - updatedAt < 8000,
+      turnCount: state.turnCount,
+      steps: state.steps
+    })
+  },
+  refreshHit: (session) =>
+    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
+})
 
 export function parsePiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  const st = statSafe(filePath)
-  if (!st) return null
-  const sig = `${st.size}:${Math.round(st.mtimeMs)}`
-  const hit = piCache.get(filePath)
-  if (hit && hit.sig === sig) {
-    return hit.session
-      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 8000 }
-      : null
-  }
+  return piCache.parse(filePath, mtimeMs)
+}
 
-  let raw = ''
-  try {
-    raw = fs.readFileSync(filePath, 'utf8')
-  } catch {
-    return hit?.session ?? null
-  }
+export function getPiCacheStats(filePath: string) {
+  return piCache.getEntryStats(filePath)
+}
 
-  const sessionId = path.basename(filePath, '.jsonl')
-  let cwd: string | undefined
-  let title = ''
-  let turnCount = 0
-  let model: string | undefined
-  let prevUserTs = 0
-  const steps: RawStep[] = []
-
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    let entry: Record<string, unknown>
-    try {
-      entry = JSON.parse(trimmed) as Record<string, unknown>
-    } catch {
-      continue
-    }
-
-    if (entry.type === 'session' && typeof entry.cwd === 'string' && entry.cwd) {
-      cwd = entry.cwd
-      continue
-    }
-    if (entry.type !== 'message') continue
-    const msg = entry.message as Record<string, unknown> | undefined
-    if (!msg) continue
-    const role = String(msg.role || '')
-    const at = parseIsoMs(msg.timestamp) || parseIsoMs(entry.timestamp)
-
-    if (role === 'user' || role === 'synthetic') {
-      turnCount++
-      if (!title) {
-        const txt = firstText(msg.content)
-        if (txt) title = txt
-      }
-      if (at) prevUserTs = at
-      continue
-    }
-    if (role !== 'assistant') continue
-
-    const usage = (msg.usage || {}) as Record<string, unknown>
-    const mModel = normalizeModelName(String(msg.model || ''))
-    if (mModel) model = mModel
-    const output = Math.max(0, Number(usage.output || 0)) + Math.max(0, Number(usage.reasoning || 0))
-    const reasoning = Math.max(0, Number(usage.reasoning || 0))
-    const input = Math.max(0, Number(usage.input || 0))
-    const cached = Math.max(0, Number(usage.cacheRead || usage.cache_read || 0))
-    const cacheWrite = Math.max(0, Number(usage.cacheWrite || usage.cache_write || 0))
-    const durMs = typeof msg.durationMs === 'number' && msg.durationMs > 0 ? msg.durationMs : null
-
-    if (input + cached + output > 0) {
-      steps.push({
-        turnIndex: Math.max(1, turnCount),
-        startedAt: prevUserTs || at,
-        endedAt: at,
-        model: mModel,
-        input,
-        cached,
-        cacheWrite,
-        output,
-        reasoning,
-        ttftMs: null,
-        durMs
-      })
-    }
-  }
-
-  const session = buildSessionMetrics({
-    source: 'pi',
-    sessionId,
-    title: title || `pi ${sessionId.slice(0, 8)}`,
-    cwd,
-    model,
-    updatedAt: mtimeMs,
-    running: Date.now() - mtimeMs < 8000,
-    turnCount,
-    steps
-  })
-
-  if (piCache.size > 150) piCache.clear()
-  piCache.set(filePath, { sig, session })
-  return session ? { ...session } : null
+export function clearPiCache(): void {
+  piCache.clear()
 }
 
 export function scanPiSessions(
