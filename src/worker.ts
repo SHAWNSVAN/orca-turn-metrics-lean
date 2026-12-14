@@ -4,7 +4,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessions } from './adapters/index.ts'
-import { defaultHomeDir, normFsPath } from './adapters/common.ts'
+import {
+  defaultHomeDir,
+  normFsPath,
+  type PriorityLookupSpec
+} from './adapters/common.ts'
 import {
   DEFAULT_CACHE_TTL_MINUTES,
   DEFAULT_COMPACT_RECOMMEND_K,
@@ -32,20 +36,26 @@ import {
 import { createPopoverController } from './popover.ts'
 import {
   extractFocusedSessionHint,
-  matchesSessionIdSet,
+  matchesScopedSessionIdSet,
+  normalizeAgentHint,
   orderSessionsForDisplay,
   pickActiveSession,
-  type FocusedSessionHint
+  type FocusedSessionHint,
+  type ScopedPrefixBucket
 } from './selection.ts'
 import {
+  ALL_COLLAPSIBLE_SECTIONS,
   DEFAULT_STATUS_BAR_SECTIONS,
   clampStatusBarText,
   formatStatusBarText,
+  normalizeCollapsedSections,
   normalizeStatusBarPreset,
   normalizeStatusBarSections,
   serializeStatusBarSections,
+  type AgentSource,
   type CacheHealthInfo,
   type ClickOpenMode,
+  type CollapsibleSectionId,
   type HistoryRange,
   type MetricsStatePayload,
   type PanelTab,
@@ -60,6 +70,7 @@ import {
 
 const ITEM_ID = 'metrics'
 const PANEL_ID = 'turn-metrics'
+const COLLAPSED_SECTIONS_STORAGE_KEY = 'ui.collapsedSections'
 const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 const ACTIVE_LIVE_POLL_MS = 1000
 const HOST_WORKING_MAX_STALE_MS = 120_000
@@ -275,6 +286,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const homeDir = defaultHomeDir()
   let config = defaultConfig()
+  let collapsedSections: CollapsibleSectionId[] = []
+  let collapsedSectionsLoaded = false
+  let collapsedWriteChain: Promise<void> = Promise.resolve()
+  let pendingCollapsedWrites = 0
+  let collapsedEpoch = 0
   let pinnedKey: string | null = null
   let lastState: MetricsStatePayload | null = null
   let historyCache: { fetchedAt: number; sessions: SessionMetrics[] } | null = null
@@ -283,7 +299,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastBarErrorLog = ''
   let lastEventWorkspaceId: string | null = null
   let lastEventFocusedHint: FocusedSessionHint | null = null
-  const lastEventSessionByWorkspace = new Map<string, string>()
+  const lastEventSessionByWorkspace = new Map<string, { sessionId: string; source: AgentSource | null }>()
   const pendingPings = new Map<string, () => void>()
   let settingsWriteChain: Promise<void> = Promise.resolve()
   let pendingSettingWrites = 0
@@ -346,22 +362,262 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   const initialSettingsReady = syncSettings()
 
-  const resolveHostContext = async (): Promise<{
+  const syncCollapsedSections = async (): Promise<boolean> => {
+    if (stopped) return false
+    if (!orca.storage || typeof orca.storage.get !== 'function') {
+      collapsedSectionsLoaded = true
+      return false
+    }
+    const myEpoch = ++collapsedEpoch
+    try {
+      const stored = await orca.storage.get(COLLAPSED_SECTIONS_STORAGE_KEY)
+      if (stopped || myEpoch !== collapsedEpoch) return false
+      collapsedSections = normalizeCollapsedSections(stored)
+      collapsedSectionsLoaded = true
+      return true
+    } catch {
+      return false
+    }
+  }
+  const initialStorageReady = syncCollapsedSections()
+
+  const buildPriorityLookupSpec = (params: {
+    pinnedKey: string | null
+    focusedHint: FocusedSessionHint | null
+    terminalSessionMap: Map<string, string>
+    terminalProviderMap: Map<string, AgentSource>
+    knownProviderByVariant?: Map<string, AgentSource | 'ambiguous'>
+    activeTabNativeIds: string[]
+    activeTabOrcaSessionId: string | null
+    activeTabProvider?: string | null
+    lastEventSession: { sessionId: string; source: AgentSource | null } | null
+    workspaceNativeEntries: Array<{ id: string; provider?: string }>
+    workingEntries: Array<{ id: string; source: AgentSource | null }>
+  }): PriorityLookupSpec => {
+    const any: string[] = []
+    const bySource: Partial<Record<AgentSource, string[]>> = {}
+    const exactOnlyBySource: Partial<Record<AgentSource, string[]>> = {}
+    const seenAny = new Set<string>()
+    const seenBySource = new Map<string, Set<string>>()
+    const seenExactBySource = new Map<string, Set<string>>()
+
+    const lookupKnownProvider = (id?: string | null): AgentSource | 'ambiguous' | null => {
+      if (!id || !params.knownProviderByVariant) return null
+      let found: AgentSource | null = null
+      for (const v of normalizeNativeIdVariants(id)) {
+        const prov = params.knownProviderByVariant.get(v)
+        if (prov === 'ambiguous') return 'ambiguous'
+        if (prov) {
+          if (found && found !== prov) return 'ambiguous'
+          found = prov
+        }
+      }
+      return found
+    }
+
+    const addBucket = (
+      bucketMap: Partial<Record<AgentSource, string[]>>,
+      seenMap: Map<string, Set<string>>,
+      source: AgentSource,
+      id: string
+    ) => {
+      let set = seenMap.get(source)
+      if (!set) {
+        set = new Set<string>()
+        seenMap.set(source, set)
+      }
+      if (set.has(id)) return
+      set.add(id)
+      if (!bucketMap[source]) bucketMap[source] = []
+      bucketMap[source]!.push(id)
+    }
+
+    const addScoped = (
+      raw?: string | null,
+      explicitSource?: AgentSource | 'ambiguous' | null,
+      exactOnly = false
+    ) => {
+      if (!raw || typeof raw !== 'string') return
+      const trimmed = raw.trim()
+      if (!trimmed) return
+      let source: AgentSource | 'ambiguous' | null = explicitSource ?? null
+      let id = trimmed
+      const colonIdx = trimmed.indexOf(':')
+      if (colonIdx > 0) {
+        const parsedPrefix = normalizeAgentHint(trimmed.slice(0, colonIdx))
+        if (parsedPrefix) {
+          source = parsedPrefix
+          id = trimmed.slice(colonIdx + 1).trim()
+        }
+      }
+      if (!id) return
+      if (!source) {
+        source = lookupKnownProvider(id)
+      }
+      // Keep genuinely ambiguous IDs out of unscoped `any` broadcasts
+      if (source === 'ambiguous') return
+      if (source) {
+        if (exactOnly) {
+          addBucket(exactOnlyBySource, seenExactBySource, source, id)
+        } else {
+          addBucket(bySource, seenBySource, source, id)
+        }
+        return
+      }
+      if (!seenAny.has(id)) {
+        seenAny.add(id)
+        any.push(id)
+      }
+    }
+
+    // 1. Pinned session: strict exact match scoped to its recorded agent source.
+    if (params.pinnedKey) {
+      addScoped(params.pinnedKey, null, true)
+    }
+
+    const resolveIdsProvider = (ids: Array<string | null | undefined>): AgentSource | 'ambiguous' | null => {
+      let found: AgentSource | null = null
+      for (const id of ids) {
+        const prov = lookupKnownProvider(id)
+        if (prov === 'ambiguous') return 'ambiguous'
+        if (prov) {
+          if (found && found !== prov) return 'ambiguous'
+          found = prov
+        }
+      }
+      return found
+    }
+
+    const activeTabSource: AgentSource | 'ambiguous' | null =
+      normalizeAgentHint(params.activeTabProvider) ??
+      resolveIdsProvider([...params.activeTabNativeIds, params.activeTabOrcaSessionId])
+
+    // 2. Focused session hint (provider-scoped when known across focusedHint, terminal, tab, or host feeds).
+    if (params.focusedHint) {
+      const termId = params.focusedHint.terminalId
+      const termSessId = termId ? params.terminalSessionMap.get(termId) : undefined
+      const sameActiveTab = Boolean(
+        params.focusedHint.orcaSessionId &&
+          params.activeTabOrcaSessionId &&
+          params.focusedHint.orcaSessionId.trim().toLowerCase() ===
+            params.activeTabOrcaSessionId.trim().toLowerCase()
+      )
+      const hintSource: AgentSource | 'ambiguous' | null =
+        normalizeAgentHint(params.focusedHint.agent) ??
+        (termId ? params.terminalProviderMap.get(termId) ?? null : null) ??
+        (sameActiveTab ? activeTabSource : null) ??
+        resolveIdsProvider([
+          params.focusedHint.providerSessionId,
+          termSessId,
+          params.focusedHint.orcaSessionId
+        ])
+      addScoped(params.focusedHint.providerSessionId, hintSource)
+      if (termSessId) {
+        addScoped(termSessId, hintSource)
+      }
+      if (sameActiveTab) {
+        for (const id of params.activeTabNativeIds) {
+          addScoped(id, hintSource ?? activeTabSource)
+        }
+      }
+      addScoped(params.focusedHint.orcaSessionId, hintSource)
+    }
+
+    // 3. Active chat tab native IDs (provider-scoped when domain record knows provider).
+    for (const id of params.activeTabNativeIds) addScoped(id, activeTabSource)
+    addScoped(params.activeTabOrcaSessionId, activeTabSource)
+
+    // 4. Last agent.status.changed event for this workspace.
+    if (params.lastEventSession) {
+      addScoped(params.lastEventSession.sessionId, params.lastEventSession.source)
+    }
+
+    // 5. Focused workspace domain entries (bounded).
+    for (const entry of params.workspaceNativeEntries.slice(0, 16)) {
+      addScoped(entry.id, normalizeAgentHint(entry.provider))
+    }
+
+    // 6. Bounded working/running terminal IDs when no stronger explicit focus exists
+    //    (keeps explicit empty chat tabs isolated).
+    const hasExplicitFocus = Boolean(
+      params.pinnedKey ||
+        params.focusedHint?.providerSessionId ||
+        params.focusedHint?.orcaSessionId ||
+        params.activeTabOrcaSessionId
+    )
+    if (!hasExplicitFocus) {
+      for (const entry of params.workingEntries.slice(0, 8)) {
+        addScoped(entry.id, entry.source)
+      }
+    }
+
+    return { any, bySource, exactOnlyBySource }
+  }
+
+  const addToScopedBucket = (
+    bucket: ScopedPrefixBucket,
+    variant: string,
+    source: AgentSource | null
+  ) => {
+    if (source) {
+      let set = bucket.bySource[source]
+      if (!set) {
+        set = new Set<string>()
+        bucket.bySource[source] = set
+      }
+      set.add(variant)
+    } else {
+      bucket.any.add(variant)
+    }
+  }
+
+  const resolveHostContext = async (
+    domainIndex?: ReturnType<typeof loadOrcaDomainIndex>
+  ): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
     focusedHint: FocusedSessionHint | null
-    workingPrefixes: Set<string>
-    runtimeSessionPrefixes: Set<string>
-    workspaceSessionPrefixes: Set<string>
+    workingPrefixes: ScopedPrefixBucket
+    runtimeSessionPrefixes: ScopedPrefixBucket
+    workspaceSessionPrefixes: ScopedPrefixBucket
     terminalSessionMap: Map<string, string>
+    terminalProviderMap: Map<string, AgentSource>
+    knownProviderByVariant: Map<string, AgentSource | 'ambiguous'>
+    workingEntries: Array<{ id: string; source: AgentSource | null }>
     isSharedPathWorkspace: boolean
   }> => {
     let focusedWorkspace: MetricsStatePayload['focusedWorkspace'] = null
     let focusedHint: FocusedSessionHint | null = null
-    const workingPrefixes = new Set<string>()
-    const runtimeSessionPrefixes = new Set<string>()
-    const workspaceSessionPrefixes = new Set<string>()
+    const workingPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
+    const runtimeSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
+    const workspaceSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const terminalSessionMap = new Map<string, string>()
+    const terminalProviderMap = new Map<string, AgentSource>()
+    const workingEntries: Array<{ id: string; source: AgentSource | null }> = []
+    const seenWorkingEntry = new Set<string>()
+    const addWorkingEntry = (id?: string | null, source?: AgentSource | null) => {
+      if (!id || typeof id !== 'string') return
+      const trimmed = id.trim()
+      if (!trimmed) return
+      const dedupeKey = `${source || ''}:${trimmed}`
+      if (seenWorkingEntry.has(dedupeKey)) return
+      seenWorkingEntry.add(dedupeKey)
+      workingEntries.push({ id: trimmed, source: source ?? null })
+    }
     let isSharedPathWorkspace = false
+
+    const rawAgents: Array<{
+      terminalId?: string
+      sessionId?: string
+      state?: string
+      source: AgentSource | null
+    }> = []
+    const rawRuntimeSessions: Array<{
+      sessionId?: string
+      inFocused: boolean
+      inExplicitFocusedWs: boolean
+      running: boolean
+      source: AgentSource | null
+    }> = []
 
     try {
       const ctx = orca.host.has('workspace.readContext')
@@ -405,18 +661,18 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (focusedWorkspace?.id && agentWsId && !sameOrcaWorkspace(agentWsId, focusedWorkspace.id)) {
             continue
           }
-          if (a.terminalId && a.sessionId) {
-            terminalSessionMap.set(a.terminalId, a.sessionId)
-          }
-          if (a.sessionId) {
-            for (const v of normalizeNativeIdVariants(a.sessionId)) {
-              workspaceSessionPrefixes.add(v)
-              // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
-              if (a.state === 'working') {
-                workingPrefixes.add(v)
-              }
-            }
-          }
+          const agentRaw =
+            typeof (a as any).agent === 'string'
+              ? (a as any).agent
+              : typeof (a as any).provider === 'string'
+                ? (a as any).provider
+                : undefined
+          rawAgents.push({
+            terminalId: a.terminalId,
+            sessionId: a.sessionId,
+            state: a.state,
+            source: normalizeAgentHint(agentRaw)
+          })
         }
       }
 
@@ -432,16 +688,124 @@ export default function activate(orca: OrcaWorkerApi): void {
             !focusedWorkspace?.id ||
             !s.workspaceId ||
             sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
-          for (const v of normalizeNativeIdVariants(s.sessionId)) {
-            if (focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)) {
-              workspaceSessionPrefixes.add(v)
-            }
-            if (s.running && inFocused) runtimeSessionPrefixes.add(v)
-          }
+          const inExplicitFocusedWs = Boolean(
+            focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
+          )
+          const sessAgentRaw =
+            typeof (s as any).agent === 'string'
+              ? (s as any).agent
+              : typeof (s as any).provider === 'string'
+                ? (s as any).provider
+                : undefined
+          rawRuntimeSessions.push({
+            sessionId: s.sessionId,
+            inFocused,
+            inExplicitFocusedWs,
+            running: Boolean(s.running),
+            source: normalizeAgentHint(sessAgentRaw)
+          })
         }
       }
     } catch {
       /* host queries are best-effort */
+    }
+
+    // Reconcile known providers across agents.list, agent.listSessions, focusedHint, and domain records
+    // BEFORE populating unscoped buckets so an untagged feed entry never leaks into another agent.
+    const knownProviderByVariant = new Map<string, AgentSource | 'ambiguous'>()
+    const recordKnownProvider = (id?: string | null, source?: AgentSource | null) => {
+      if (!id || !source) return
+      for (const v of normalizeNativeIdVariants(id)) {
+        const prev = knownProviderByVariant.get(v)
+        if (!prev) knownProviderByVariant.set(v, source)
+        else if (prev !== source) knownProviderByVariant.set(v, 'ambiguous')
+      }
+    }
+
+    if (focusedHint) {
+      const fhSource = normalizeAgentHint(focusedHint.agent)
+      if (fhSource) {
+        recordKnownProvider(focusedHint.providerSessionId, fhSource)
+        recordKnownProvider(focusedHint.orcaSessionId, fhSource)
+        if (focusedHint.terminalId) {
+          for (const a of rawAgents) {
+            if (a.terminalId === focusedHint.terminalId && a.sessionId) {
+              recordKnownProvider(a.sessionId, fhSource)
+            }
+          }
+        }
+      }
+    }
+    for (const a of rawAgents) recordKnownProvider(a.sessionId, a.source)
+    // Filter out foreign-workspace runtime rows so another workspace's provider cannot pollute or create false conflicts here.
+    for (const s of rawRuntimeSessions) {
+      if (s.inFocused) recordKnownProvider(s.sessionId, s.source)
+    }
+    if (domainIndex && focusedWorkspace?.id) {
+      const dm = resolveWorkspaceDomainMatch(focusedWorkspace.id, domainIndex)
+      for (const e of dm.nativeIdEntries || []) {
+        recordKnownProvider(e.id, normalizeAgentHint(e.provider))
+      }
+    }
+
+    const resolveReconciledSource = (
+      explicit: AgentSource | null,
+      id?: string | null
+    ): AgentSource | 'ambiguous' | null => {
+      if (explicit) return explicit
+      if (!id) return null
+      let found: AgentSource | null = null
+      for (const v of normalizeNativeIdVariants(id)) {
+        const prov = knownProviderByVariant.get(v)
+        if (prov === 'ambiguous') return 'ambiguous'
+        if (prov) {
+          if (found && found !== prov) return 'ambiguous'
+          found = prov
+        }
+      }
+      return found
+    }
+
+    for (const a of rawAgents) {
+      const resolvedSource = resolveReconciledSource(a.source, a.sessionId)
+      if (a.terminalId && a.sessionId) {
+        terminalSessionMap.set(a.terminalId, a.sessionId)
+        if (resolvedSource && resolvedSource !== 'ambiguous') {
+          terminalProviderMap.set(a.terminalId, resolvedSource)
+        }
+      }
+      // Keep genuinely ambiguous untagged entries out of unrestricted fallback buckets.
+      if (resolvedSource === 'ambiguous') continue
+      if (a.sessionId) {
+        for (const v of normalizeNativeIdVariants(a.sessionId)) {
+          addToScopedBucket(workspaceSessionPrefixes, v, resolvedSource)
+          // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
+          if (a.state === 'working') {
+            addToScopedBucket(workingPrefixes, v, resolvedSource)
+          }
+        }
+        if (a.state === 'working') {
+          addWorkingEntry(a.sessionId, resolvedSource)
+        }
+      }
+    }
+
+    for (const s of rawRuntimeSessions) {
+      const resolvedSource = resolveReconciledSource(s.source, s.sessionId)
+      if (resolvedSource === 'ambiguous') continue
+      if (s.sessionId) {
+        for (const v of normalizeNativeIdVariants(s.sessionId)) {
+          if (s.inExplicitFocusedWs) {
+            addToScopedBucket(workspaceSessionPrefixes, v, resolvedSource)
+          }
+          if (s.running && s.inFocused) {
+            addToScopedBucket(runtimeSessionPrefixes, v, resolvedSource)
+          }
+        }
+        if (s.running && s.inFocused) {
+          addWorkingEntry(s.sessionId, resolvedSource)
+        }
+      }
     }
 
     return {
@@ -451,6 +815,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       runtimeSessionPrefixes,
       workspaceSessionPrefixes,
       terminalSessionMap,
+      terminalProviderMap,
+      knownProviderByVariant,
+      workingEntries,
       isSharedPathWorkspace
     }
   }
@@ -610,6 +977,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       statusBarText,
       statusBarTone
     }
+    if (collapsedSectionsLoaded) {
+      nextState.collapsedSections = [...collapsedSections]
+    } else {
+      delete nextState.collapsedSections
+    }
     lastState = nextState
     pushStatusBar(nextState)
     broadcastState(nextState)
@@ -625,7 +997,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     refreshing = true
     const run = (async (): Promise<MetricsStatePayload> => {
       try {
-        await initialSettingsReady
+        await Promise.all([initialSettingsReady, initialStorageReady])
+        const domainIndex = loadOrcaDomainIndex(homeDir)
         const {
           focusedWorkspace,
           focusedHint,
@@ -633,16 +1006,35 @@ export default function activate(orca: OrcaWorkerApi): void {
           runtimeSessionPrefixes,
           workspaceSessionPrefixes,
           terminalSessionMap,
+          terminalProviderMap,
+          knownProviderByVariant,
+          workingEntries,
           isSharedPathWorkspace
-        } = await resolveHostContext()
+        } = await resolveHostContext(domainIndex)
 
-        const domainIndex = loadOrcaDomainIndex(homeDir)
         const domainMatch = resolveWorkspaceDomainMatch(focusedWorkspace?.id, domainIndex)
         const strictWorkspaceIsolation =
           Boolean(focusedWorkspace?.id) && (domainMatch.hasWorkspaceRecord || isSharedPathWorkspace)
+        const lastEventEntry = focusedWorkspace?.id
+          ? lastEventSessionByWorkspace.get(focusedWorkspace.id) || null
+          : null
+        const lastEventSessionId = lastEventEntry?.sessionId || null
+        const priorityLookup = buildPriorityLookupSpec({
+          pinnedKey,
+          focusedHint,
+          terminalSessionMap,
+          terminalProviderMap,
+          knownProviderByVariant,
+          activeTabNativeIds: domainMatch.activeTabNativeIds,
+          activeTabOrcaSessionId: domainMatch.activeTabOrcaSessionId,
+          activeTabProvider: domainMatch.activeTabProvider,
+          lastEventSession: lastEventEntry,
+          workspaceNativeEntries: domainMatch.nativeIdEntries,
+          workingEntries
+        })
 
         const scanNowMs = Date.now()
-        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds).map((s) => {
+        const sessions = collectAllSessions(config, homeDir, 24, priorityLookup).map((s) => {
           const lastAct = Math.max(
             s.updatedAt || 0,
             s.latestTurn?.endedAt || 0,
@@ -650,9 +1042,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           const ageMs = lastAct > 0 ? Math.max(0, scanNowMs - lastAct) : Number.POSITIVE_INFINITY
           const hostWorking =
-            ageMs < HOST_WORKING_MAX_STALE_MS && matchesSessionIdSet(s, workingPrefixes)
+            ageMs < HOST_WORKING_MAX_STALE_MS && matchesScopedSessionIdSet(s, workingPrefixes)
           const hostRuntimeActive =
-            ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesSessionIdSet(s, runtimeSessionPrefixes)
+            ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
           return {
             ...s,
             running: s.running || hostWorking || hostRuntimeActive
@@ -663,13 +1055,12 @@ export default function activate(orca: OrcaWorkerApi): void {
           return b.updatedAt - a.updatedAt
         })
 
-        const lastEventSessionId = focusedWorkspace?.id
-          ? lastEventSessionByWorkspace.get(focusedWorkspace.id) || null
-          : null
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
-          workspaceSessionPrefixes,
+          workspaceSessionPrefixes: workspaceSessionPrefixes.any,
+          workspaceSessionPrefixesBySource: workspaceSessionPrefixes.bySource,
           exactWorkspaceNativeIds: domainMatch.nativeIds,
+          exactWorkspaceEntries: domainMatch.nativeIdEntries,
           otherWorkspaceNativeIds: domainMatch.otherWorkspaceNativeIds,
           strictWorkspaceIsolation
         }
@@ -679,11 +1070,20 @@ export default function activate(orca: OrcaWorkerApi): void {
           hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
           activeTabOrcaSessionId: domainMatch.activeTabOrcaSessionId,
           activeTabNativeIds: domainMatch.activeTabNativeIds,
+          activeTabProvider: domainMatch.activeTabProvider,
           focusedHint,
           terminalSessionMap,
-          lastEventSessionId
+          terminalProviderMap,
+          knownProviderByVariant,
+          lastEventSessionId,
+          lastEventSource: lastEventEntry?.source ?? null
         })
         const orderedSessions = orderSessionsForDisplay(sessions, focusScopeOpts)
+        let displaySessions = orderedSessions.slice(0, 24)
+        if (active && !displaySessions.some((s) => s.key === active.key)) {
+          const activeTagged = orderedSessions.find((s) => s.key === active.key) || active
+          displaySessions = [activeTagged, ...displaySessions.slice(0, 23)]
+        }
         const liveConfig: PluginConfig = cloneConfig(config)
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
@@ -715,7 +1115,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           followMode,
           active,
           cacheHealth,
-          sessions: orderedSessions.slice(0, 24),
+          sessions: displaySessions,
+          ...(collapsedSectionsLoaded ? { collapsedSections: [...collapsedSections] } : {}),
           statusBarText,
           statusBarTone
         }
@@ -1100,6 +1501,69 @@ export default function activate(orca: OrcaWorkerApi): void {
           return { patch, writes }
         })
       }
+      case 'setCollapsedSections': {
+        const hasSingleSection = typeof rec.section === 'string' && typeof rec.collapsed === 'boolean'
+        const singleSection = hasSingleSection ? (rec.section as string) : null
+        const singleCollapsed = hasSingleSection ? Boolean(rec.collapsed) : false
+        const rawList =
+          rec.collapsedSections !== undefined ? rec.collapsedSections : rec.sections
+        pendingCollapsedWrites++
+        const run = async (): Promise<MetricsStatePayload> => {
+          try {
+            if (stopped) throw new Error('Plugin deactivated')
+            await Promise.all([initialSettingsReady, initialStorageReady])
+            if (stopped) throw new Error('Plugin deactivated')
+            if (!collapsedSectionsLoaded) {
+              await syncCollapsedSections()
+              if (stopped) throw new Error('Plugin deactivated')
+              if (!collapsedSectionsLoaded) {
+                const readErr = new Error(
+                  'Storage unavailable: could not load existing collapsed sections before update'
+                )
+                orca.log('[storage] aborted collapsedSections write: initial storage read still failing')
+                throw readErr
+              }
+            }
+            let next: CollapsibleSectionId[]
+            if (singleSection !== null) {
+              const valid = (ALL_COLLAPSIBLE_SECTIONS as readonly string[]).includes(singleSection)
+              if (valid) {
+                const set = new Set<CollapsibleSectionId>(collapsedSections)
+                if (singleCollapsed) set.add(singleSection as CollapsibleSectionId)
+                else set.delete(singleSection as CollapsibleSectionId)
+                next = ALL_COLLAPSIBLE_SECTIONS.filter((s) => set.has(s))
+              } else {
+                next = [...collapsedSections]
+              }
+            } else {
+              next = normalizeCollapsedSections(rawList)
+            }
+            if (orca.storage && typeof orca.storage.set === 'function') {
+              try {
+                await orca.storage.set(COLLAPSED_SECTIONS_STORAGE_KEY, next)
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err)
+                orca.log(`[storage] failed to persist collapsedSections: ${msg}`)
+                throw err
+              }
+            }
+            if (stopped) throw new Error('Plugin deactivated')
+            collapsedEpoch++
+            collapsedSections = next
+            collapsedSectionsLoaded = true
+            const latest = applyConfigToLastState() || (await refresh())
+            return cleanJson(latest)
+          } finally {
+            pendingCollapsedWrites = Math.max(0, pendingCollapsedWrites - 1)
+          }
+        }
+        const task = collapsedWriteChain.then(run, run)
+        collapsedWriteChain = task.then(
+          () => undefined,
+          () => undefined
+        )
+        return task
+      }
       case 'togglePopover':
         return popover.toggle()
       case 'panelPong': {
@@ -1171,6 +1635,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     'setClickOpenMode',
     'setCacheExpiryWarningEnabled',
     'setCacheExpiryConfig',
+    'setCollapsedSections',
     'togglePopover',
     'panelPong',
     'reportHostTheme',
@@ -1205,7 +1670,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.events.on('agent.status.changed', (payload) => {
       const wsKey = payload?.workspaceListId || payload?.workspaceId || null
       if (wsKey && payload?.sessionId) {
-        lastEventSessionByWorkspace.set(wsKey, payload.sessionId)
+        const evSource = normalizeAgentHint(
+          typeof (payload as any)?.agent === 'string'
+            ? (payload as any).agent
+            : typeof (payload as any)?.provider === 'string'
+              ? (payload as any).provider
+              : undefined
+        )
+        lastEventSessionByWorkspace.set(wsKey, { sessionId: payload.sessionId, source: evSource })
       }
       scheduleDebouncedRefresh(180)
     }),
@@ -1248,7 +1720,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  void initialSettingsReady.then(() => {
+  if (orca.storage && typeof orca.storage.onDidChange === 'function') {
+    subs.push(
+      orca.storage.onDidChange((change) => {
+        if (change?.key !== COLLAPSED_SECTIONS_STORAGE_KEY) return
+        const runSync = () =>
+          syncCollapsedSections().then((applied) => {
+            if (!applied || stopped) return
+            applyConfigToLastState()
+          })
+        if (pendingCollapsedWrites > 0) {
+          const waitAndSync = (): void => {
+            void collapsedWriteChain
+              .catch(() => undefined)
+              .then(() => {
+                if (stopped) return
+                if (pendingCollapsedWrites > 0) {
+                  waitAndSync()
+                  return
+                }
+                return runSync()
+              })
+          }
+          waitAndSync()
+        } else {
+          void runSync()
+        }
+      })
+    )
+  }
+
+  void Promise.all([initialSettingsReady, initialStorageReady]).then(() => {
     if (stopped) return
     restartPollTimer()
     void refresh()

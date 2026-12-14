@@ -2,20 +2,35 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  DirectoryDiscoveryCache,
+  InternalFileIdIndex,
   LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
-  listRecentFiles,
+  extractCleanTitleFromParts,
+  normFsPath,
   normalizeModelName,
+  parseAdapterPriorityQuery,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
+  rootsCacheKey,
+  selectPriorityFiles,
   statSafe,
-  walkFiles,
+  type AdapterPriorityInput,
   type RawStep
 } from './common.ts'
 
 const geminiCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const geminiDiscovery = new DirectoryDiscoveryCache(16, 10_000)
+const geminiInternalIdIndex = new InternalFileIdIndex(2048)
+
+export function clearGeminiCache(): void {
+  geminiCache.clear()
+  geminiDiscovery.clear()
+  geminiInternalIdIndex.clear()
+}
 
 export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const st = statSafe(filePath)
@@ -64,8 +79,9 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
     const mType = String(m.type || m.role || '')
     if (mType === 'user') {
       turnCount++
-      if (!title && typeof m.content === 'string' && m.content.trim()) {
-        title = m.content.trim()
+      if (!title) {
+        const cleaned = extractCleanTitleFromParts(m.content)
+        if (cleaned) title = cleaned
       }
       if (ts) prevTs = ts
       continue
@@ -106,7 +122,7 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   const session = buildSessionMetrics({
     source: 'gemini',
     sessionId,
-    title: title || `Gemini ${sessionId.slice(0, 8)}`,
+    title: resolveSessionTitle(title, cwd, `Gemini ${sessionId.slice(0, 8)}`),
     cwd,
     model,
     updatedAt,
@@ -116,19 +132,42 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   })
 
   geminiCache.set(filePath, { sig, session })
+  if (session?.sessionId) {
+    geminiInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+  }
   return cloneSessionMetrics(session)
 }
 
 export function scanGeminiSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
-  maxAgeMs = 30 * 86_400_000
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
-  const files = walkFiles(
-    path.join(homeDir, '.gemini', 'tmp'),
-    (p) => p.replace(/\\/g, '/').includes('/chats/') && p.endsWith('.json')
+  const root = path.join(homeDir, '.gemini', 'tmp')
+  const cacheKey = rootsCacheKey('gemini', [root])
+  const { allFiles, recent, dirSig } = geminiDiscovery.scan(
+    cacheKey,
+    [root],
+    (p) => p.replace(/\\/g, '/').includes('/chats/') && p.endsWith('.json'),
+    limit,
+    maxAgeMs
   )
-  const recent = listRecentFiles(files, limit, maxAgeMs)
+  const seenFiles = new Set(recent.map((r) => r.file))
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles,
+      seenFiles,
+      query,
+      discoveryCache: geminiDiscovery,
+      missScope: cacheKey,
+      dirSig,
+      internalIdIndex: geminiInternalIdIndex,
+      peekHeaderIds: true
+    })
+    recent.push(...extra)
+  }
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseGeminiFile(item.file, item.mtimeMs)

@@ -1,11 +1,12 @@
 import { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice } from './pricing.ts'
-import type {
-  AgentSource,
-  CacheFreshnessStatus,
-  CacheHealthInfo,
-  ResolvedLanguage,
-  SessionMetrics,
-  TurnMetric
+import {
+  normalizeModelName,
+  type AgentSource,
+  type CacheFreshnessStatus,
+  type CacheHealthInfo,
+  type ResolvedLanguage,
+  type SessionMetrics,
+  type TurnMetric
 } from './protocol.ts'
 
 export { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice }
@@ -144,26 +145,29 @@ export const CACHE_EXPIRY_MIN_EXPIRED_TOKENS = 2000
  */
 export function computeColdResendTokens(session: SessionMetrics | null | undefined): number {
   if (!session) return 0
+  if (session.hasMeasuredContext === false) return 0
+  if (session.latestTurn?.endContextMeasured === false) return 0
   const ctx = session.latestContext
   if (ctx) {
-    return (
+    const promptTokens =
       Math.max(0, ctx.input || 0) +
       Math.max(0, ctx.cached || 0) +
-      Math.max(0, ctx.cacheWrite || 0) +
-      visibleCarryOverOutput(ctx.output, ctx.reasoning)
-    )
+      Math.max(0, ctx.cacheWrite || 0)
+    // Require real measured prompt tokens; output-only rows must not report fake prompt resend tokens.
+    if (promptTokens <= 0) return 0
+    return promptTokens + visibleCarryOverOutput(ctx.output, ctx.reasoning)
   }
   const latest = session.latestTurn
   if (!latest) return 0
   if (typeof latest.endContextTokens === 'number' && Number.isFinite(latest.endContextTokens)) {
     return Math.max(0, latest.endContextTokens)
   }
-  return (
+  const latestPrompt =
     Math.max(0, latest.input || 0) +
     Math.max(0, latest.cached || 0) +
-    Math.max(0, latest.cacheWrite || 0) +
-    visibleCarryOverOutput(latest.output, latest.reasoning)
-  )
+    Math.max(0, latest.cacheWrite || 0)
+  if (latestPrompt <= 0) return 0
+  return latestPrompt + visibleCarryOverOutput(latest.output, latest.reasoning)
 }
 
 export function computeCacheHealth(
@@ -262,13 +266,41 @@ export function annotateCacheExpiryTurns(turnsChronological: TurnMetric[]): Turn
     const prev = turnsChronological[i - 1]
     const cur = turnsChronological[i]
 
-    const prevContext =
+    // Require strictly consecutive turns (missing/unmeasured intervening turns invalidate comparison).
+    if (
+      typeof prev.turnIndex === 'number' &&
+      typeof cur.turnIndex === 'number' &&
+      cur.turnIndex !== prev.turnIndex + 1
+    ) {
+      delete cur.cacheExpiredTokens
+      continue
+    }
+
+    // Switching models mid-session naturally resets provider prompt cache; never flag as TTL expiry.
+    // Compare previous turn's final call model against current turn's entry call model (handles A -> B -> A multi-call turns).
+    const prevModel = normalizeModelName(prev.endModel ?? prev.model)?.toLowerCase()
+    const curModel = normalizeModelName(cur.entryModel ?? cur.model)?.toLowerCase()
+    if (prevModel && curModel && prevModel !== curModel) {
+      delete cur.cacheExpiredTokens
+      continue
+    }
+
+    // If the previous turn's final call was output-only (no measured prompt tokens),
+    // never fall back to summed multi-call prompt totals as a fake end context.
+    if (prev.endContextMeasured === false) {
+      delete cur.cacheExpiredTokens
+      continue
+    }
+
+    const prevPromptSum =
+      Math.max(0, prev.input) + Math.max(0, prev.cached) + Math.max(0, prev.cacheWrite)
+    const prevHasExplicitEnd =
       typeof prev.endContextTokens === 'number' && Number.isFinite(prev.endContextTokens)
-        ? Math.max(0, prev.endContextTokens)
-        : Math.max(0, prev.input) +
-          Math.max(0, prev.cached) +
-          Math.max(0, prev.cacheWrite) +
-          visibleCarryOverOutput(prev.output, prev.reasoning)
+    const prevContext = prevHasExplicitEnd
+      ? Math.max(0, prev.endContextTokens!)
+      : prevPromptSum > 0
+        ? prevPromptSum + visibleCarryOverOutput(prev.output, prev.reasoning)
+        : 0
 
     if (prevContext < CACHE_EXPIRY_MIN_PREV_CONTEXT) {
       delete cur.cacheExpiredTokens

@@ -939,12 +939,12 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.equal(getEl('mCache').textContent, '⚠Cold')
     assert.equal(getEl('chAdviceBanner').style.display, 'flex')
 
-    // 3. Post-hoc turn badge & header summary
+    // 3. Post-hoc turn badge & header summary (honest non-definitive wording)
     assert.equal(getEl('turnMissSummary').style.display, 'inline-flex')
-    assert.match(getEl('turnMissSummary').textContent, /⚠ 1 cache miss · 58\.4k/)
+    assert.match(getEl('turnMissSummary').textContent, /⚠ 1 likely miss · 58\.4k/)
     const row = getEl('turnList').children[0]
     assert.equal(row._refs.coldBadge.style.display, 'inline-flex')
-    assert.equal(row._refs.coldBadge.textContent, 'Cache miss 58.4k')
+    assert.equal(row._refs.coldBadge.textContent, 'Likely miss 58.4k')
 
     // 3b. Running state in ZH & EN + Auto 10m Antigravity/Gemini header pill + provider tooltip
     const runningHealth = computeCacheHealth(

@@ -7,9 +7,17 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  exactFsKey,
+  extractCleanSessionTitle,
+  extractCleanTitleFromParts,
   normFsPath,
   normalizeModelName,
+  parseAdapterPriorityQuery,
+  parsePositiveContextWindow,
+  resolveSessionTitle,
+  sqlPrefixUpperBound,
   statSafe,
+  type AdapterPriorityInput,
   type RawStep
 } from './common.ts'
 
@@ -52,18 +60,32 @@ interface OcMsgRow {
   data: string
 }
 
+function extractOpenCodeUserTitle(d: Record<string, any>): string | null {
+  for (const field of [d.content, d.parts, d.text, d.summary?.title]) {
+    const cleaned = extractCleanTitleFromParts(field)
+    if (cleaned) return cleaned
+  }
+  return null
+}
+
+export function clearOpenCodeCache(): void {
+  opencodeDbCache.clear()
+}
+
 export function scanOpenCodeSessions(
   homeDir = defaultHomeDir(),
   dbOverride?: string,
   limit = 8,
-  maxAgeMs = 14 * 86_400_000
+  maxAgeMs = 14 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const dbPath = defaultOpenCodeDbPath(homeDir, dbOverride)
   const mainSt = statSafe(dbPath)
   if (!mainSt || !mainSt.isFile()) return []
 
+  const query = parseAdapterPriorityQuery(priorityIds)
   const sig = dbSig(dbPath)
-  const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}`
+  const cacheKey = `${exactFsKey(dbPath)}|${limit}|${maxAgeMs}|${query.cacheKey}`
   const hit = opencodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()
@@ -104,6 +126,77 @@ export function scanOpenCodeSessions(
       )
       .all(cutoff, limit) as OcSessionRow[]
 
+    if (query.allLower.length) {
+      const seenExactLower = new Set(sessions.map((s) => s.id.toLowerCase()))
+      // Determine missing exact IDs strictly by equality (never suppressed by a longer prefix hit).
+      const missingExactRaw: string[] = []
+      const missingExactLower: string[] = []
+      const seenRawArg = new Set<string>()
+      for (const rawId of query.allRaw) {
+        const low = rawId.toLowerCase()
+        if (seenExactLower.has(low)) continue
+        if (!seenRawArg.has(rawId)) {
+          seenRawArg.add(rawId)
+          missingExactRaw.push(rawId)
+        }
+        if (!seenRawArg.has(low)) {
+          seenRawArg.add(low)
+          missingExactRaw.push(low)
+        }
+        if (!missingExactLower.includes(low)) missingExactLower.push(low)
+      }
+
+      if (missingExactRaw.length) {
+        // Indexed primary-key exact lookup (no lower(id) table scan)
+        const placeholders = missingExactRaw.map(() => '?').join(', ')
+        const exactRows = db
+          .prepare(
+            `SELECT id, directory, title, model, time_updated, time_busy, time_idle
+             FROM ${sessionTable}
+             WHERE id IN (${placeholders})`
+          )
+          .all(...missingExactRaw) as OcSessionRow[]
+        for (const row of exactRows) {
+          const low = row.id.toLowerCase()
+          if (!seenExactLower.has(low)) {
+            seenExactLower.add(low)
+            sessions.push(row)
+          }
+        }
+      }
+
+      // Indexed prefix range lookup ONLY for flexible IDs >= 8 chars with no exact match
+      const missingFlexForPrefix = query.flexibleRaw.filter(
+        (rawId) => rawId.length >= 8 && !seenExactLower.has(rawId.toLowerCase())
+      )
+      if (missingFlexForPrefix.length) {
+        const rangeStmt = db.prepare(
+          `SELECT id, directory, title, model, time_updated, time_busy, time_idle
+           FROM ${sessionTable}
+           WHERE id >= ? AND id < ?
+           ORDER BY id ASC
+           LIMIT 2`
+        )
+        const triedRanges = new Set<string>()
+        for (const rawId of missingFlexForPrefix.slice(0, 12)) {
+          for (const candidatePrefix of new Set([rawId, rawId.toLowerCase()])) {
+            if (triedRanges.has(candidatePrefix)) continue
+            triedRanges.add(candidatePrefix)
+            const upper = sqlPrefixUpperBound(candidatePrefix)
+            if (!upper) continue
+            const prefRows = rangeStmt.all(candidatePrefix, upper) as OcSessionRow[]
+            for (const row of prefRows) {
+              const low = row.id.toLowerCase()
+              if (!seenExactLower.has(low)) {
+                seenExactLower.add(low)
+                sessions.push(row)
+              }
+            }
+          }
+        }
+      }
+    }
+
     const msgStmt = db.prepare(
       `SELECT id, type, time_created, time_updated, data
        FROM ${msgTable}
@@ -116,6 +209,9 @@ export function scanOpenCodeSessions(
       const rows = msgStmt.all(sess.id) as OcMsgRow[]
       let turnCount = 0
       let model = normalizeModelName(sess.model)
+      let title = extractCleanSessionTitle(sess.title) || ''
+      let contextWindowTokens: number | undefined
+      let contextWindowModel: string | undefined
       let latestUpdated = sess.time_updated || 0
       const steps: RawStep[] = []
 
@@ -130,9 +226,31 @@ export function scanOpenCodeSessions(
         const role = r.type || d.role || (d.tokens?.output !== undefined ? 'assistant' : 'user')
         if (role === 'user' || role === 'synthetic') {
           turnCount++
+          if (!title && role === 'user') {
+            const cleaned = extractOpenCodeUserTitle(d)
+            if (cleaned) title = cleaned
+          }
           continue
         }
         if (role !== 'assistant') continue
+
+        const m = normalizeModelName(d.modelID || d.model?.modelID || d.model?.id)
+        if (m) {
+          if (model && model.toLowerCase() !== m.toLowerCase()) {
+            // Clear prior model's window limit on switch unless this message reports a fresh limit.
+            contextWindowTokens = undefined
+            contextWindowModel = undefined
+          }
+          model = m
+        }
+
+        const rawLimit =
+          parsePositiveContextWindow(d.model?.limit?.context) ??
+          parsePositiveContextWindow(d.contextLimit)
+        if (rawLimit !== undefined) {
+          contextWindowTokens = rawLimit
+          contextWindowModel = m || model
+        }
 
         const tokens = (d.tokens && typeof d.tokens === 'object' ? d.tokens : {}) as Record<string, any>
         const cache = (tokens.cache && typeof tokens.cache === 'object' ? tokens.cache : {}) as Record<string, any>
@@ -146,8 +264,6 @@ export function scanOpenCodeSessions(
               ? time.streamed
               : undefined
         const completed = typeof time.completed === 'number' ? time.completed : undefined
-        const m = normalizeModelName(d.modelID || d.model?.modelID || d.model?.id)
-        if (m) model = m
 
         const input = Math.max(0, Number(tokens.input || 0))
         const cached = Math.max(0, Number(cache.read || 0))
@@ -187,12 +303,19 @@ export function scanOpenCodeSessions(
       const busyFresh = busyUnclosed && nowMs - Math.max(latestUpdated, sess.time_busy || 0) < 120_000
       const isBusy = busyFresh || steps.some((s) => s.live)
 
+      const boundContextWindow =
+        contextWindowTokens !== undefined &&
+        (!contextWindowModel || !model || contextWindowModel.toLowerCase() === model.toLowerCase())
+          ? contextWindowTokens
+          : undefined
+
       const built = buildSessionMetrics({
         source: 'opencode',
         sessionId: sess.id,
-        title: sess.title || `OpenCode ${sess.id.slice(0, 8)}`,
+        title: resolveSessionTitle(title, sess.directory || undefined, `OpenCode ${sess.id.slice(0, 8)}`),
         cwd: sess.directory || undefined,
         model,
+        contextWindowTokens: boundContextWindow,
         updatedAt: latestUpdated,
         running: isBusy,
         turnCount,

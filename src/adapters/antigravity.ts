@@ -3,16 +3,24 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  DirectoryDiscoveryCache,
   LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
-  listRecentFiles,
+  extractCleanSessionTitle,
+  normFsPath,
   normalizeModelName,
   orcaAppDataRoots,
+  parseAdapterPriorityQuery,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
+  rootsCacheKey,
+  selectPriorityFiles,
+  statBigIntSafe,
   statSafe,
+  type AdapterPriorityInput,
   type RawStep
 } from './common.ts'
 
@@ -167,18 +175,20 @@ function extractWorkspaceFromText(text: string): string | undefined {
   return mCmd?.[1]?.trim()
 }
 
-function extractRequestTitle(text: string): string | undefined {
-  const unescaped = text.replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\\"/g, '"')
-  const m = unescaped.match(/<USER_REQUEST>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/)
-  if (m?.[1]) {
-    const lines = m[1]
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('The saved chat history') && !l.startsWith('```'))
-    const candidate = lines[lines.length - 1] || lines[0]
-    if (candidate) return candidate
+function extractRequestTitle(row: Record<string, unknown>, rawLine: string): string | null {
+  for (const field of ['content', 'text', 'message', 'prompt', 'user_input']) {
+    const val = row[field]
+    if (typeof val === 'string' && val.trim()) {
+      const cleaned = extractCleanSessionTitle(val)
+      if (cleaned) return cleaned
+    }
   }
-  return undefined
+  const unescaped = rawLine.replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\\"/g, '"')
+  const m = unescaped.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
+  if (m?.[1]) {
+    return extractCleanSessionTitle(m[1])
+  }
+  return null
 }
 
 function discoverBrainDirs(homeDir: string): string[] {
@@ -206,10 +216,12 @@ const sessionCache = new LruCache<
   string,
   { sig: string; liveStepStartMs: number; session: SessionMetrics | null }
 >(150)
+const agyDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 
 export function clearAntigravityCache(): void {
   sessionCache.clear()
   dbMemo.clear()
+  agyDiscovery.clear()
 }
 
 function isAntigravitySessionRunning(
@@ -312,7 +324,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     if (row.type === 'USER_INPUT') {
       turnCount++
       if (!title) {
-        const t = extractRequestTitle(trimmed)
+        const t = extractRequestTitle(row, trimmed)
         if (t) title = t
       }
       if (ts) prevStepTs = ts
@@ -367,7 +379,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const session = buildSessionMetrics({
     source: 'antigravity',
     sessionId: convId,
-    title: title || `Antigravity ${convId.slice(0, 8)}`,
+    title: resolveSessionTitle(title, cwd, `Antigravity ${convId.slice(0, 8)}`),
     cwd,
     model,
     updatedAt: effectiveUpdatedAt,
@@ -380,45 +392,61 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   return cloneSessionMetrics(session)
 }
 
+function extractAgyConvId(filePath: string): string[] {
+  const normFile = filePath.replace(/\\/g, '/')
+  const m = normFile.match(/\/brain\/([^/]+)\/\.system_generated\//i)
+  const convId = (m?.[1] || path.basename(path.dirname(filePath))).toLowerCase()
+  return convId ? [convId] : []
+}
+
 export function scanAntigravitySessions(
   homeDir = defaultHomeDir(),
   limit = 24,
-  priorityIds: string[] = [],
+  priorityIds: AdapterPriorityInput = [],
   maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
-  const candidates: string[] = []
-  for (const brainDir of discoverBrainDirs(homeDir)) {
-    try {
-      for (const d of fs.readdirSync(brainDir, { withFileTypes: true })) {
-        if (!d.isDirectory() || d.name.startsWith('.')) continue
-        const logsDir = path.join(brainDir, d.name, '.system_generated', 'logs')
-        const full = path.join(logsDir, 'transcript_full.jsonl')
-        if (fs.existsSync(full)) candidates.push(full)
-        else {
-          const compact = path.join(logsDir, 'transcript.jsonl')
-          if (fs.existsSync(compact)) candidates.push(compact)
+  const brainDirs = discoverBrainDirs(homeDir)
+  if (!brainDirs.length) return []
+  const cacheKey = rootsCacheKey('agy', brainDirs)
+  const { allFiles, recent, dirSig } = agyDiscovery.scan(
+    cacheKey,
+    brainDirs,
+    (p) => {
+      const base = path.basename(p)
+      return (
+        (base === 'transcript_full.jsonl' || base === 'transcript.jsonl') &&
+        p.replace(/\\/g, '/').includes('/.system_generated/logs/')
+      )
+    },
+    limit,
+    maxAgeMs,
+    (files) => {
+      // Prefer transcript_full.jsonl over transcript.jsonl within the same conversation dir
+      const byConv = new Map<string, string>()
+      for (const f of files) {
+        const key = path.dirname(f).toLowerCase()
+        const prev = byConv.get(key)
+        if (!prev || (path.basename(f) === 'transcript_full.jsonl' && path.basename(prev) !== 'transcript_full.jsonl')) {
+          byConv.set(key, f)
         }
       }
-    } catch {
-      /* ignore */
+      return [...byConv.values()]
     }
-  }
+  )
 
-  const recent = listRecentFiles(candidates, limit, maxAgeMs)
   const seenFiles = new Set(recent.map((r) => r.file))
-  if (priorityIds.length) {
-    const lowPrio = priorityIds.map((p) => p.toLowerCase()).filter(Boolean)
-    for (const file of candidates) {
-      if (seenFiles.has(file)) continue
-      const lowFile = file.replace(/\\/g, '/').toLowerCase()
-      if (lowPrio.some((id) => lowFile.includes(`/brain/${id}/`))) {
-        const st = statSafe(file)
-        if (st && st.size > 0) {
-          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
-          seenFiles.add(file)
-        }
-      }
-    }
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles,
+      seenFiles,
+      query,
+      discoveryCache: agyDiscovery,
+      missScope: cacheKey,
+      dirSig,
+      fileIdExtractor: extractAgyConvId
+    })
+    recent.push(...extra)
   }
   const out: SessionMetrics[] = []
   for (const item of recent) {

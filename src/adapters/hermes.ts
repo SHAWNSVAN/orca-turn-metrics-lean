@@ -3,18 +3,30 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  DirectoryDiscoveryCache,
   IncrementalJsonlCache,
+  InternalFileIdIndex,
   LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
-  listRecentFiles,
+  exactFsKey,
+  extractCleanSessionTitle,
+  extractCleanTitleFromParts,
+  matchesPriorityQueryId,
   normFsPath,
   normalizeModelName,
+  parseAdapterPriorityQuery,
   parseIsoMs,
+  parsePositiveContextWindow,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
+  rootsCacheKey,
+  selectPriorityFiles,
+  sqlPrefixUpperBound,
   statSafe,
   walkFiles,
+  type AdapterPriorityInput,
   type ExtraSessionTotals,
   type RawStep
 } from './common.ts'
@@ -133,6 +145,15 @@ function extractBranchFromObj(obj: Record<string, unknown> | null | undefined): 
   return undefined
 }
 
+function extractContextWindowFromObj(obj: Record<string, unknown> | null | undefined): number | undefined {
+  if (!obj) return undefined
+  for (const key of ['model_context_window', 'context_window', 'context_length', 'max_context_tokens']) {
+    const parsed = parsePositiveContextWindow(obj[key])
+    if (parsed !== undefined) return parsed
+  }
+  return undefined
+}
+
 function dbSig(dbPath: string): string {
   const mainSt = statSafe(dbPath)
   if (!mainSt) return ''
@@ -140,17 +161,29 @@ function dbSig(dbPath: string): string {
   return `${mainSt.size}:${Math.round(mainSt.mtimeMs)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
 }
 
-export function discoverHermesSources(
+function isHermesSessionFile(p: string): boolean {
+  const base = path.basename(p).toLowerCase()
+  if (base === '.sessions.json' || base === 'sessions.json' || base === 'config.json') return false
+  return /\.(jsonl|json)$/i.test(p)
+}
+
+/**
+ * Discovers Hermes DB files, session directories, and explicit single-file overrides
+ * in O(roots + profiles) without walking/statting all 1,000+ session files on every poll.
+ */
+function discoverHermesSourceLayout(
   homeDir = defaultHomeDir(),
   override?: string
-): { dbPaths: string[]; sessionFiles: string[] } {
+): { dbPaths: string[]; sessionDirs: string[]; singleSessionFiles: string[] } {
   const dbPaths: string[] = []
-  const sessionFiles: string[] = []
+  const sessionDirs: string[] = []
+  const singleSessionFiles: string[] = []
   const seenDb = new Set<string>()
-  const seenFiles = new Set<string>()
+  const seenDirs = new Set<string>()
+  const seenSingle = new Set<string>()
 
   const addDb = (p: string) => {
-    const norm = normFsPath(p)
+    const norm = exactFsKey(p)
     if (!norm || seenDb.has(norm)) return
     const st = statSafe(p)
     if (st?.isFile() && st.size > 0) {
@@ -159,28 +192,30 @@ export function discoverHermesSources(
     }
   }
 
-  const addSessionFile = (p: string) => {
-    const base = path.basename(p).toLowerCase()
-    if (base === '.sessions.json' || base === 'sessions.json' || base === 'config.json') return
-    const norm = normFsPath(p)
-    if (!norm || seenFiles.has(norm)) return
+  const addSessionDir = (d: string) => {
+    const norm = exactFsKey(d)
+    if (!norm || seenDirs.has(norm)) return
+    if (statSafe(d)?.isDirectory()) {
+      seenDirs.add(norm)
+      sessionDirs.push(d)
+    }
+  }
+
+  const addSingleFile = (p: string) => {
+    if (!isHermesSessionFile(p)) return
+    const norm = exactFsKey(p)
+    if (!norm || seenSingle.has(norm)) return
     const st = statSafe(p)
     if (st?.isFile() && st.size > 0) {
-      seenFiles.add(norm)
-      sessionFiles.push(p)
+      seenSingle.add(norm)
+      singleSessionFiles.push(p)
     }
   }
 
   const scanRoot = (rootDir: string) => {
     if (!statSafe(rootDir)?.isDirectory()) return
     addDb(path.join(rootDir, 'state.db'))
-
-    const sessDir = path.join(rootDir, 'sessions')
-    if (statSafe(sessDir)?.isDirectory()) {
-      for (const f of walkFiles(sessDir, (p) => /\.(jsonl|json)$/i.test(p))) {
-        addSessionFile(f)
-      }
-    }
+    addSessionDir(path.join(rootDir, 'sessions'))
 
     const profilesDir = path.join(rootDir, 'profiles')
     if (statSafe(profilesDir)?.isDirectory()) {
@@ -194,12 +229,7 @@ export function discoverHermesSources(
         if (!ent.isDirectory()) continue
         const pRoot = path.join(profilesDir, ent.name)
         addDb(path.join(pRoot, 'state.db'))
-        const pSessDir = path.join(pRoot, 'sessions')
-        if (statSafe(pSessDir)?.isDirectory()) {
-          for (const f of walkFiles(pSessDir, (p) => /\.(jsonl|json)$/i.test(p))) {
-            addSessionFile(f)
-          }
-        }
+        addSessionDir(path.join(pRoot, 'sessions'))
       }
     }
   }
@@ -209,18 +239,16 @@ export function discoverHermesSources(
     const st = statSafe(target)
     if (st?.isFile()) {
       if (/\.(db|sqlite|sqlite3)$/i.test(target)) addDb(target)
-      else if (/\.(jsonl|json)$/i.test(target)) addSessionFile(target)
+      else if (/\.(jsonl|json)$/i.test(target)) addSingleFile(target)
       else addDb(target)
     } else if (st?.isDirectory()) {
       scanRoot(target)
-      // Only treat the override directory itself as a flat sessions directory when no standard Hermes layout was found
-      if (dbPaths.length === 0 && sessionFiles.length === 0) {
-        for (const f of walkFiles(target, (p) => /\.(jsonl|json)$/i.test(p))) {
-          addSessionFile(f)
-        }
+      // Treat the override directory itself as a flat sessions directory only when no standard layout exists.
+      if (dbPaths.length === 0 && sessionDirs.length === 0) {
+        addSessionDir(target)
       }
     }
-    return { dbPaths, sessionFiles }
+    return { dbPaths, sessionDirs, singleSessionFiles }
   }
 
   const roots: string[] = []
@@ -239,12 +267,33 @@ export function discoverHermesSources(
 
   const seenRoots = new Set<string>()
   for (const r of roots) {
-    const norm = normFsPath(r)
+    const norm = exactFsKey(r)
     if (!norm || seenRoots.has(norm)) continue
     seenRoots.add(norm)
     scanRoot(r)
   }
 
+  return { dbPaths, sessionDirs, singleSessionFiles }
+}
+
+export function discoverHermesSources(
+  homeDir = defaultHomeDir(),
+  override?: string
+): { dbPaths: string[]; sessionFiles: string[] } {
+  const { dbPaths, sessionDirs, singleSessionFiles } = discoverHermesSourceLayout(homeDir, override)
+  const sessionFiles: string[] = [...singleSessionFiles]
+  const seenFiles = new Set<string>(singleSessionFiles.map(normFsPath))
+  for (const dir of sessionDirs) {
+    for (const f of walkFiles(dir, isHermesSessionFile)) {
+      const norm = normFsPath(f)
+      if (!norm || seenFiles.has(norm)) continue
+      const st = statSafe(f)
+      if (st?.isFile() && st.size > 0) {
+        seenFiles.add(norm)
+        sessionFiles.push(f)
+      }
+    }
+  }
   return { dbPaths, sessionFiles }
 }
 
@@ -278,13 +327,15 @@ const hermesDbCache = new LruCache<
 export function scanHermesDb(
   dbPath: string,
   limit = 24,
-  maxAgeMs = 30 * 86_400_000
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const mainSt = statSafe(dbPath)
   if (!mainSt || !mainSt.isFile()) return []
 
+  const query = parseAdapterPriorityQuery(priorityIds)
   const sig = dbSig(dbPath)
-  const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}`
+  const cacheKey = `${exactFsKey(dbPath)}|${limit}|${maxAgeMs}|${query.cacheKey}`
   const hit = hermesDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 10_000)) {
     const nowMs = Date.now()
@@ -323,6 +374,10 @@ export function scanHermesDb(
       'name',
       'model',
       'model_config',
+      'model_context_window',
+      'context_window',
+      'context_length',
+      'max_context_tokens',
       'metadata',
       'cwd',
       'working_dir',
@@ -380,7 +435,7 @@ export function scanHermesDb(
           'metadata'
         ]
           .filter((c) => msgCols.has(c))
-          .map((c) => (c === 'content' ? 'SUBSTR(content, 1, 240) AS content' : c))
+          .map((c) => (c === 'content' ? 'SUBSTR(content, 1, 600) AS content' : c))
         const msgOrder = msgCols.has('id')
           ? 'id ASC'
           : msgTsCol
@@ -416,12 +471,74 @@ export function scanHermesDb(
       .prepare(`SELECT ${selectList} FROM sessions s ORDER BY ${openFirstExpr}${tsOrderExpr} LIMIT ?`)
       .all(fetchLimit) as Array<Record<string, unknown>>
 
+    if (query.allLower.length) {
+      const seenRowIds = new Set(sessionRows.map((r) => String(r[idCol] || '').trim().toLowerCase()))
+      // Determine missing exact IDs strictly by equality (never suppressed by a longer prefix hit).
+      const missingExactRaw: string[] = []
+      const seenArg = new Set<string>()
+      for (const rawId of query.allRaw) {
+        const low = rawId.toLowerCase()
+        if (seenRowIds.has(low)) continue
+        if (!seenArg.has(rawId)) {
+          seenArg.add(rawId)
+          missingExactRaw.push(rawId)
+        }
+        if (!seenArg.has(low)) {
+          seenArg.add(low)
+          missingExactRaw.push(low)
+        }
+      }
+
+      if (missingExactRaw.length) {
+        // Indexed primary-key exact lookup (no lower(id) table scan)
+        const placeholders = missingExactRaw.map(() => '?').join(', ')
+        const exactRows = db
+          .prepare(`SELECT ${selectList} FROM sessions s WHERE s.${idCol} IN (${placeholders})`)
+          .all(...missingExactRaw) as Array<Record<string, unknown>>
+        for (const r of exactRows) {
+          const rid = String(r[idCol] || '').trim().toLowerCase()
+          if (rid && !seenRowIds.has(rid)) {
+            seenRowIds.add(rid)
+            sessionRows.push(r)
+          }
+        }
+      }
+
+      // Indexed prefix range lookup ONLY for flexible IDs >= 8 chars with no exact match
+      const missingFlexForPrefix = query.flexibleRaw.filter(
+        (rawId) => rawId.length >= 8 && !seenRowIds.has(rawId.toLowerCase())
+      )
+      if (missingFlexForPrefix.length) {
+        const rangeStmt = db.prepare(
+          `SELECT ${selectList} FROM sessions s WHERE s.${idCol} >= ? AND s.${idCol} < ? ORDER BY s.${idCol} ASC LIMIT 2`
+        )
+        const triedRanges = new Set<string>()
+        for (const rawId of missingFlexForPrefix.slice(0, 12)) {
+          for (const candidatePrefix of new Set([rawId, rawId.toLowerCase()])) {
+            if (triedRanges.has(candidatePrefix)) continue
+            triedRanges.add(candidatePrefix)
+            const upper = sqlPrefixUpperBound(candidatePrefix)
+            if (!upper) continue
+            const prefRows = rangeStmt.all(candidatePrefix, upper) as Array<Record<string, unknown>>
+            for (const r of prefRows) {
+              const rid = String(r[idCol] || '').trim().toLowerCase()
+              if (rid && !seenRowIds.has(rid)) {
+                seenRowIds.add(rid)
+                sessionRows.push(r)
+              }
+            }
+          }
+        }
+      }
+    }
+
     const cutoff = Date.now() - maxAgeMs
     const out: SessionMetrics[] = []
 
     for (const row of sessionRows) {
       const sessionId = String(row[idCol] || '').trim()
       if (!sessionId) continue
+      const isPrioritySession = query.allLower.length > 0 && matchesPriorityQueryId(sessionId, query)
 
       const startedAt = parseIsoMs(row.started_at)
       const endedAt = parseIsoMs(row.ended_at)
@@ -438,9 +555,14 @@ export function scanHermesDb(
         extractCwdFromObj(row) || extractCwdFromObj(metaObj) || extractCwdFromObj(modelCfg)
       const branch =
         extractBranchFromObj(row) || extractBranchFromObj(metaObj) || extractBranchFromObj(modelCfg)
+      let contextWindowTokens =
+        extractContextWindowFromObj(row) ||
+        extractContextWindowFromObj(modelCfg) ||
+        extractContextWindowFromObj(metaObj)
+      let contextWindowModel = contextWindowTokens !== undefined ? model : undefined
       let title =
-        (typeof row.title === 'string' && row.title.trim()) ||
-        (typeof row.name === 'string' && row.name.trim()) ||
+        extractCleanSessionTitle(typeof row.title === 'string' ? row.title : undefined) ||
+        extractCleanSessionTitle(typeof row.name === 'string' ? row.name : undefined) ||
         ''
 
       const sessUsage = extractUsageFields(row)
@@ -467,8 +589,8 @@ export function scanHermesDb(
         if (role === 'user') {
           turnCount += 1
           if (!title) {
-            const txt = firstText(m.content)
-            if (txt) title = txt
+            const cleaned = extractCleanTitleFromParts(m.content)
+            if (cleaned) title = cleaned
           }
           if (ts > 0) prevTriggerTs = ts
           continue
@@ -490,7 +612,18 @@ export function scanHermesDb(
         const mModel =
           normalizeModelName(typeof m.model === 'string' ? m.model : undefined) ||
           normalizeModelName(typeof mMeta?.model === 'string' ? mMeta.model : undefined)
-        if (mModel) model = mModel
+        if (mModel) {
+          if (model && model.toLowerCase() !== mModel.toLowerCase()) {
+            contextWindowTokens = undefined
+            contextWindowModel = undefined
+          }
+          model = mModel
+        }
+        const mWin = extractContextWindowFromObj(mMeta) || extractContextWindowFromObj(m)
+        if (mWin !== undefined) {
+          contextWindowTokens = mWin
+          contextWindowModel = mModel || model
+        }
 
         const rawTtft =
           num(m.ttft_ms) || num(m.first_token_ms) || num(mMeta?.ttft_ms) || num(mMeta?.ttftMs)
@@ -534,7 +667,7 @@ export function scanHermesDb(
       }
 
       const effectiveUpdatedAt = latestUpdated > 0 ? latestUpdated : dbMtimeMs
-      if (effectiveUpdatedAt > 0 && effectiveUpdatedAt < cutoff) continue
+      if (!isPrioritySession && effectiveUpdatedAt > 0 && effectiveUpdatedAt < cutoff) continue
 
       const effectiveTurnCount =
         turnCount > 0 ? turnCount : Math.max(0, Math.ceil(num(row.message_count) / 2))
@@ -628,19 +761,28 @@ export function scanHermesDb(
         }
       }
 
+      const hasMeasuredContext = msgSteps.length > 0
+      const boundContextWindow =
+        hasMeasuredContext &&
+        contextWindowTokens !== undefined &&
+        (!contextWindowModel || !model || contextWindowModel.toLowerCase() === model.toLowerCase())
+          ? contextWindowTokens
+          : undefined
       const running = !endedAt && latestUpdated > 0 && Date.now() - latestUpdated < 15_000
       const built = buildSessionMetrics({
         source: 'hermes',
         sessionId,
-        title: title || `Hermes ${sessionId.slice(0, 8)}`,
+        title: resolveSessionTitle(title, cwd, `Hermes ${sessionId.slice(0, 8)}`),
         cwd,
         branch,
         model,
+        contextWindowTokens: boundContextWindow,
+        hasMeasuredContext,
         updatedAt: effectiveUpdatedAt,
         running,
         turnCount: effectiveTurnCount,
         steps,
-        skipCacheExpiryDetection: usedSyntheticWeights,
+        skipCacheExpiryDetection: usedSyntheticWeights || !hasMeasuredContext,
         extraSessionTotals
       })
       if (built) {
@@ -653,6 +795,13 @@ export function scanHermesDb(
       return b.updatedAt - a.updatedAt
     })
     const sliced = out.slice(0, limit)
+    if (query.allLower.length && out.length > limit) {
+      for (let i = limit; i < out.length; i++) {
+        if (matchesPriorityQueryId(out[i].sessionId, query)) {
+          sliced.push(out[i])
+        }
+      }
+    }
 
     hermesDbCache.set(cacheKey, {
       sig,
@@ -678,6 +827,8 @@ interface HermesFileState {
   cwd?: string
   branch?: string
   model?: string
+  contextWindowTokens?: number
+  contextWindowModel?: string
   turnCount: number
   maxMsgTs: number
   prevTriggerTs: number
@@ -719,8 +870,8 @@ function applyHermesMessage(
   if (role === 'user') {
     state.turnCount += 1
     if (!state.title) {
-      const txt = firstText(msg.content)
-      if (txt) state.title = txt
+      const cleaned = extractCleanTitleFromParts(msg.content)
+      if (cleaned) state.title = cleaned
     }
     if (ts > 0) state.prevTriggerTs = ts
     return
@@ -732,7 +883,18 @@ function applyHermesMessage(
   if (role !== 'assistant') return
 
   const mModel = normalizeModelName(typeof msg.model === 'string' ? msg.model : undefined)
-  if (mModel) state.model = mModel
+  if (mModel) {
+    if (state.model && state.model.toLowerCase() !== mModel.toLowerCase()) {
+      state.contextWindowTokens = undefined
+      state.contextWindowModel = undefined
+    }
+    state.model = mModel
+  }
+  const mWin = extractContextWindowFromObj(msg) || extractContextWindowFromObj(parseJsonObj(msg.metadata))
+  if (mWin !== undefined) {
+    state.contextWindowTokens = mWin
+    state.contextWindowModel = mModel || state.model
+  }
 
   const usageObj = parseJsonObj(msg.usage) || parseJsonObj(msg.token_usage) || msg
   const u = extractUsageFields(usageObj)
@@ -771,13 +933,21 @@ function feedHermesJsonlLine(state: HermesFileState, line: string): void {
   if (entryType === 'session' || entryType === 'session_meta' || entryType === 'session_start') {
     if (typeof entry.session_id === 'string' && entry.session_id.trim()) state.sessionId = entry.session_id.trim()
     else if (typeof entry.id === 'string' && entry.id.trim()) state.sessionId = entry.id.trim()
-    if (typeof entry.title === 'string' && entry.title.trim()) state.title = entry.title.trim()
+    if (typeof entry.title === 'string' && entry.title.trim()) {
+      const cleaned = extractCleanSessionTitle(entry.title)
+      if (cleaned) state.title = cleaned
+    }
     const c = extractCwdFromObj(entry)
     if (c) state.cwd = c
     const b = extractBranchFromObj(entry)
     if (b) state.branch = b
     const m = normalizeModelName(typeof entry.model === 'string' ? entry.model : undefined)
     if (m) state.model = m
+    const cw = extractContextWindowFromObj(entry) || extractContextWindowFromObj(parseJsonObj(entry.model_config))
+    if (cw !== undefined) {
+      state.contextWindowTokens = cw
+      state.contextWindowModel = m || state.model
+    }
     const ts = parseIsoMs(entry.timestamp || entry.started_at)
     if (ts > 0) state.prevTriggerTs = ts
     return
@@ -801,13 +971,21 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
     const resolvedSteps = state.steps.map((s) =>
       s.endedAt ? s : { ...s, endedAt: latestUpdated }
     )
+    const boundContextWindow =
+      state.contextWindowTokens !== undefined &&
+      (!state.contextWindowModel ||
+        !state.model ||
+        state.contextWindowModel.toLowerCase() === state.model.toLowerCase())
+        ? state.contextWindowTokens
+        : undefined
     return buildSessionMetrics({
       source: 'hermes',
       sessionId: state.sessionId,
-      title: state.title || `Hermes ${state.sessionId.slice(0, 8)}`,
+      title: resolveSessionTitle(state.title, state.cwd, `Hermes ${state.sessionId.slice(0, 8)}`),
       cwd: state.cwd,
       branch: state.branch,
       model: state.model,
+      contextWindowTokens: boundContextWindow,
       updatedAt: latestUpdated,
       running: Date.now() - latestUpdated < 10_000,
       turnCount: state.turnCount,
@@ -819,6 +997,8 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
 })
 
 const hermesJsonCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const hermesDiscovery = new DirectoryDiscoveryCache(16, 10_000)
+const hermesInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function getHermesJsonlCacheStats(filePath: string) {
   return hermesJsonlCache.getEntryStats(filePath)
@@ -827,11 +1007,16 @@ export function getHermesJsonlCacheStats(filePath: string) {
 export function clearHermesFileCaches(): void {
   hermesJsonlCache.clear()
   hermesJsonCache.clear()
+  hermesDbCache.clear()
+  hermesDiscovery.clear()
+  hermesInternalIdIndex.clear()
 }
 
 export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   if (!filePath.toLowerCase().endsWith('.json')) {
-    return hermesJsonlCache.parse(filePath, mtimeMs)
+    const parsed = hermesJsonlCache.parse(filePath, mtimeMs)
+    if (parsed?.sessionId) hermesInternalIdIndex.set(parsed.sessionId.toLowerCase(), filePath)
+    return parsed
   }
 
   const st = statSafe(filePath)
@@ -858,10 +1043,16 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
   const state = createHermesFileState(filePath)
   if (typeof doc.session_id === 'string' && doc.session_id.trim()) state.sessionId = doc.session_id.trim()
   else if (typeof doc.id === 'string' && doc.id.trim()) state.sessionId = doc.id.trim()
-  if (typeof doc.title === 'string' && doc.title.trim()) state.title = doc.title.trim()
+  if (typeof doc.title === 'string' && doc.title.trim()) {
+    const cleaned = extractCleanSessionTitle(doc.title)
+    if (cleaned) state.title = cleaned
+  }
   state.cwd = extractCwdFromObj(doc)
   state.branch = extractBranchFromObj(doc)
   state.model = normalizeModelName(typeof doc.model === 'string' ? doc.model : undefined)
+  state.contextWindowTokens =
+    extractContextWindowFromObj(doc) || extractContextWindowFromObj(parseJsonObj(doc.model_config))
+  state.contextWindowModel = state.contextWindowTokens !== undefined ? state.model : undefined
   state.prevTriggerTs = parseIsoMs(doc.started_at || doc.created_at)
 
   const messages = Array.isArray(doc.messages) ? doc.messages : []
@@ -870,6 +1061,7 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     if (m) applyHermesMessage(state, m)
   }
 
+  const hasMeasuredContext = state.steps.length > 0
   const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
   if (state.steps.length === 0) {
     const docUsage = extractUsageFields(parseJsonObj(doc.usage) || parseJsonObj(doc.token_usage) || doc)
@@ -890,14 +1082,25 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     }
   }
 
+  const boundContextWindow =
+    hasMeasuredContext &&
+    state.contextWindowTokens !== undefined &&
+    (!state.contextWindowModel ||
+      !state.model ||
+      state.contextWindowModel.toLowerCase() === state.model.toLowerCase())
+      ? state.contextWindowTokens
+      : undefined
   const resolvedSteps = state.steps.map((s) => (s.endedAt ? s : { ...s, endedAt: latestUpdated }))
   const session = buildSessionMetrics({
     source: 'hermes',
     sessionId: state.sessionId,
-    title: state.title || `Hermes ${state.sessionId.slice(0, 8)}`,
+    title: resolveSessionTitle(state.title, state.cwd, `Hermes ${state.sessionId.slice(0, 8)}`),
     cwd: state.cwd,
     branch: state.branch,
     model: state.model,
+    contextWindowTokens: boundContextWindow,
+    hasMeasuredContext,
+    skipCacheExpiryDetection: !hasMeasuredContext,
     updatedAt: latestUpdated,
     running: Date.now() - latestUpdated < 10_000,
     turnCount: state.turnCount,
@@ -905,6 +1108,9 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
   })
 
   hermesJsonCache.set(filePath, { sig, session })
+  if (session?.sessionId) {
+    hermesInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+  }
   return cloneSessionMetrics(session)
 }
 
@@ -912,9 +1118,11 @@ export function scanHermesSessions(
   homeDir = defaultHomeDir(),
   pathOverride?: string,
   limit = 24,
-  maxAgeMs = 30 * 86_400_000
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
-  const { dbPaths, sessionFiles } = discoverHermesSources(homeDir, pathOverride)
+  const query = parseAdapterPriorityQuery(priorityIds)
+  const { dbPaths, sessionDirs, singleSessionFiles } = discoverHermesSourceLayout(homeDir, pathOverride)
   const byId = new Map<string, { session: SessionMetrics; fromDb: boolean }>()
 
   const upsert = (s: SessionMetrics, fromDb: boolean) => {
@@ -955,15 +1163,53 @@ export function scanHermesSessions(
   }
 
   for (const dbPath of dbPaths) {
-    for (const s of scanHermesDb(dbPath, limit, maxAgeMs)) {
+    for (const s of scanHermesDb(dbPath, limit, maxAgeMs, priorityIds)) {
       upsert(s, true)
     }
   }
 
-  const recentFiles = listRecentFiles(sessionFiles, limit, maxAgeMs)
-  for (const item of recentFiles) {
-    const s = parseHermesFile(item.file, item.mtimeMs)
-    if (s) upsert(s, false)
+  const cutoff = Date.now() - maxAgeMs
+
+  // Single-file override: honor priority/pinned IDs even when older than maxAgeMs
+  for (const file of singleSessionFiles) {
+    const st = statSafe(file)
+    if (!st || !st.isFile() || st.size <= 0) continue
+    const withinAge = st.mtimeMs >= cutoff
+    if (!withinAge && !query.allLower.length) continue
+    const s = parseHermesFile(file, st.mtimeMs)
+    if (!s) continue
+    if (withinAge || matchesPriorityQueryId(s.sessionId, query)) {
+      upsert(s, false)
+    }
+  }
+
+  if (sessionDirs.length > 0) {
+    const cacheKey = rootsCacheKey('hermes-files', [...sessionDirs].sort())
+    const scanned = hermesDiscovery.scan(
+      cacheKey,
+      sessionDirs,
+      isHermesSessionFile,
+      limit,
+      maxAgeMs
+    )
+    const seenFiles = new Set(scanned.recent.map((r) => r.file))
+    if (query.allLower.length) {
+      const extra = selectPriorityFiles({
+        allFiles: scanned.allFiles,
+        seenFiles,
+        query,
+        discoveryCache: hermesDiscovery,
+        missScope: cacheKey,
+        dirSig: scanned.dirSig,
+        internalIdIndex: hermesInternalIdIndex,
+        peekHeaderIds: true
+      })
+      scanned.recent.push(...extra)
+    }
+    for (const item of scanned.recent) {
+      const s = parseHermesFile(item.file, item.mtimeMs)
+      if (s) upsert(s, false)
+    }
   }
 
   const out = [...byId.values()].map((e) => e.session)
@@ -971,5 +1217,13 @@ export function scanHermesSessions(
     if (a.running !== b.running) return a.running ? -1 : 1
     return b.updatedAt - a.updatedAt
   })
-  return out.slice(0, limit)
+  const sliced = out.slice(0, limit)
+  if (query.allLower.length && out.length > limit) {
+    for (let i = limit; i < out.length; i++) {
+      if (matchesPriorityQueryId(out[i].sessionId, query)) {
+        sliced.push(out[i])
+      }
+    }
+  }
+  return sliced
 }

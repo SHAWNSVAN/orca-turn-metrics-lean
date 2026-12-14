@@ -35,6 +35,10 @@ export interface WorkspaceDomainMatch {
   activeTabOrcaSessionId: string | null
   /** Normalized native session IDs belonging strictly to the active chat tab (empty array when the active tab is a brand-new empty chat). */
   activeTabNativeIds: string[]
+  /** Provider name recorded on the active chat tab's domain record (e.g. 'codex', 'claude'), if known. */
+  activeTabProvider?: string | null
+  /** Native session IDs paired with their recorded domain provider for source-scoped discovery. */
+  nativeIdEntries?: Array<{ id: string; provider?: string }>
 }
 
 export function normalizeNativeIdVariants(raw?: string | null): string[] {
@@ -49,6 +53,31 @@ export function normalizeNativeIdVariants(raw?: string | null): string[] {
     if (base) out.add(base)
   }
   return [...out]
+}
+
+/**
+ * Like `normalizeNativeIdVariants`, but preserves original letter casing (critical for
+ * case-sensitive indexed SQLite lookups like OpenCode `ses_AbCdEf...`) while deduplicating
+ * case-insensitively.
+ */
+export function preserveNativeIdVariants(raw?: string | null): string[] {
+  if (!raw || typeof raw !== 'string') return []
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const out: string[] = []
+  const seenLower = new Set<string>()
+  const push = (val: string) => {
+    const low = val.toLowerCase()
+    if (!low || seenLower.has(low)) return
+    seenLower.add(low)
+    out.push(val)
+  }
+  push(trimmed)
+  if (/\.jsonl$/i.test(trimmed)) {
+    const base = path.basename(trimmed).replace(/\.jsonl$/i, '').trim()
+    if (base) push(base)
+  }
+  return out
 }
 
 /**
@@ -604,7 +633,9 @@ export function resolveWorkspaceDomainMatch(
       orcaSessionIds,
       otherWorkspaceNativeIds,
       activeTabOrcaSessionId: null,
-      activeTabNativeIds: []
+      activeTabNativeIds: [],
+      activeTabProvider: null,
+      nativeIdEntries: []
     }
   }
 
@@ -638,16 +669,19 @@ export function resolveWorkspaceDomainMatch(
       : null
 
   const activeTabNativeIds: string[] = []
+  let activeTabProvider: string | null = null
   if (activeTabOrcaSessionId) {
     const activeRec = matchedRecords.find(
       (r) => r.orcaSessionId.toLowerCase() === activeTabOrcaSessionId
     )
     if (activeRec) {
+      activeTabProvider = activeRec.provider || null
       const seenActive = new Set<string>()
       for (const nid of activeRec.nativeIds) {
-        for (const variant of normalizeNativeIdVariants(nid)) {
-          if (!seenActive.has(variant)) {
-            seenActive.add(variant)
+        for (const variant of preserveNativeIdVariants(nid)) {
+          const low = variant.toLowerCase()
+          if (!seenActive.has(low)) {
+            seenActive.add(low)
             activeTabNativeIds.push(variant)
           }
         }
@@ -656,13 +690,23 @@ export function resolveWorkspaceDomainMatch(
   }
 
   const ownNativeSet = new Set<string>()
+  const seenEntryKey = new Set<string>()
+  const nativeIdEntries: Array<{ id: string; provider?: string }> = []
   for (const r of matchedRecords) {
     orcaSessionIds.push(r.orcaSessionId)
+    const prov = r.provider || undefined
+    const provKey = (prov || '').toLowerCase()
     for (const nid of r.nativeIds) {
-      for (const variant of normalizeNativeIdVariants(nid)) {
-        if (!ownNativeSet.has(variant)) {
-          ownNativeSet.add(variant)
-          nativeIds.push(variant)
+      for (const variant of preserveNativeIdVariants(nid)) {
+        const low = variant.toLowerCase()
+        if (!ownNativeSet.has(low)) {
+          ownNativeSet.add(low)
+          nativeIds.push(low)
+        }
+        const entryKey = `${provKey}\0${low}`
+        if (!seenEntryKey.has(entryKey)) {
+          seenEntryKey.add(entryKey)
+          nativeIdEntries.push({ id: variant, provider: prov })
         }
       }
     }
@@ -680,6 +724,8 @@ export function resolveWorkspaceDomainMatch(
     orcaSessionIds,
     otherWorkspaceNativeIds,
     activeTabOrcaSessionId,
-    activeTabNativeIds
+    activeTabNativeIds,
+    activeTabProvider,
+    nativeIdEntries
   }
 }

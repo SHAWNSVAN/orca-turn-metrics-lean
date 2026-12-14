@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "execution": "trusted-worker",
   "description": "Live status bar & companion panel for per-session tokens, cache hit rate, reasoning share, turns, TTFT & tok/s, with Minimal/Standard/Full/Custom status bar presets, a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 7 agents (Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, pi, Hermes). 底部状态栏与详情面板实时展示 Token、缓存命中率、思考占比、回合数、TTFT 与 tok/s，支持极简/日常/完整/自定义状态栏档位、365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Turn Metrics v1.7.0: live status bar presets, reasoning token share, cache freshness warning, 365-day heatmap & project/model analytics. 对话速率与用量 v1.7.0 预览。"
+    "alt": "Turn Metrics v1.8.0: live status bar, context delta, collapsible panels, cache freshness & 365-day analytics. 对话速率与用量 v1.8.0 预览。"
   },
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
