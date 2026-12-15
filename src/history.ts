@@ -1,6 +1,6 @@
 import { isPathInside, normFsPath } from './adapters/common.ts'
 import { normalizeNativeIdVariants, workspaceLookupKeys } from './orca-domain.ts'
-import { computePricingCoverage, estimateCostUsd, hasPublicModelRate } from './pricing.ts'
+import { computePricingCoverage, estimateCostUsd, hasPublicModelRate, lookupModelPrice } from './pricing.ts'
 import {
   calcCachePct,
   normalizeModelName,
@@ -756,7 +756,8 @@ export function buildUsageHistory(
   const models: ModelUsageSummary[] = [...modelAccMap.values()]
     .map((m) => {
       const mTotal = m.input + m.cached + m.cacheWrite + m.output
-      const hasRate = hasPublicModelRate(m.model === UNKNOWN_MODEL_KEY ? undefined : m.model)
+      const officialRate = lookupModelPrice(m.model === UNKNOWN_MODEL_KEY ? undefined : m.model)
+      const hasRate = officialRate !== null
       const cost = hasRate ? estimateCostUsd(m.model, m.input, m.cached, m.cacheWrite, m.output) : null
       if (cost != null && mTotal > 0) {
         totalCostUsd += cost
@@ -786,6 +787,7 @@ export function buildUsageHistory(
         avgTps: m.timedOut > 0 && m.timedGenMs > 0 ? m.timedOut / (m.timedGenMs / 1000) : null,
         estimatedCostUsd: cost != null && mTotal > 0 ? cost : null,
         hasPublicRate: hasRate,
+        officialRate,
         pricingCoverage: mCov,
         sharePct: totalTokens > 0 ? Math.round((mTotal / totalTokens) * 1000) / 10 : 0
       }

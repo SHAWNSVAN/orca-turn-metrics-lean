@@ -17,7 +17,7 @@ import {
   toLocalDateKey
 } from '../src/history.ts'
 import { buildStatusBarTooltip } from '../src/i18n.ts'
-import { computePricingCoverage } from '../src/pricing.ts'
+import { computePricingCoverage, lookupModelPrice } from '../src/pricing.ts'
 import {
   STATUS_BAR_TEXT_MAX_LEN,
   STATUS_BAR_TOOLTIP_MAX_LEN,
@@ -391,25 +391,27 @@ test('v1.9.0 Deliverable 1a: cross-day, cross-model session reconciles across 7d
 
   // Verify CSV reconciles 100% with 7d (1,000 to claude-sonnet-4-5, NOT 10,000)
   const h = createPanelHarness({ lang: 'en' })
-  const csv7d = h.ui.buildHistoryCsv(hist7d, { valueDisplayMode: 'api-value', lang: 'en' })
-  assert.ok(csv7d.startsWith('\uFEFF'))
-  const rows7d = parseCsvRows(csv7d)
-  const header = rows7d[0]
-  const typeIdx = header.indexOf('row_type')
-  const nameIdx = header.indexOf('name')
-  const tokIdx = header.indexOf('total_tokens')
-  const dailyRows = rows7d.slice(1).filter((r) => r[typeIdx] === 'daily')
-  const modelRows = rows7d.slice(1).filter((r) => r[typeIdx] === 'model')
-  const summaryRow = rows7d.slice(1).find((r) => r[typeIdx] === 'summary')!
-  assert.equal(dailyRows.length, 7)
+  const dailyCsv7d = h.ui.buildHistoryCsv(hist7d, { scope: 'daily', valueDisplayMode: 'api-value', lang: 'en' })
+  assert.ok(dailyCsv7d.startsWith('\uFEFF'))
+  const dailyRows7d = parseCsvRows(dailyCsv7d)
+  const dailyTokIdx = dailyRows7d[0].indexOf('total_tokens')
+  const dailyEntries = dailyRows7d.slice(1).filter((r) => r[0] === 'daily')
+  assert.equal(dailyEntries.length, 7)
   assert.equal(
-    dailyRows.reduce((s, r) => s + Number(r[tokIdx]), 0),
+    dailyEntries.reduce((s, r) => s + Number(r[dailyTokIdx]), 0),
     1_000
   )
-  assert.equal(modelRows.length, 1)
-  assert.equal(modelRows[0][nameIdx], 'claude-sonnet-4-5')
-  assert.equal(Number(modelRows[0][tokIdx]), 1_000)
-  assert.equal(Number(summaryRow[tokIdx]), 1_000)
+
+  const modelsRows7d = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { scope: 'models', valueDisplayMode: 'api-value', lang: 'en' }))
+  const modelNameIdx = modelsRows7d[0].indexOf('model')
+  const modelTokIdx = modelsRows7d[0].indexOf('total_tokens')
+  const modelEntries = modelsRows7d.slice(1).filter((r) => r[0] === 'model')
+  assert.equal(modelEntries.length, 1)
+  assert.equal(modelEntries[0][modelNameIdx], 'claude-sonnet-4-5')
+  assert.equal(Number(modelEntries[0][modelTokIdx]), 1_000)
+
+  const overviewRows7d = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { scope: 'overview', valueDisplayMode: 'api-value', lang: 'en' }))
+  assert.equal(Number(overviewRows7d[1][overviewRows7d[0].indexOf('total_tokens')]), 1_000)
 })
 
 test('v1.9.0 Deliverable 1b: >30-turn multi-day session attributes pre-truncation turns to real dates/models (no last-day dumping)', () => {
@@ -487,7 +489,7 @@ test('v1.9.0 Deliverable 1b: >30-turn multi-day session attributes pre-truncatio
 
   // CSV matches 7d = 3,000 exactly
   const h = createPanelHarness({ lang: 'en' })
-  const rows7d = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { valueDisplayMode: 'tokens-only' }))
+  const rows7d = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { scope: 'daily', valueDisplayMode: 'tokens-only' }))
   const tokIdx = rows7d[0].indexOf('total_tokens')
   const typeIdx = rows7d[0].indexOf('row_type')
   const dailySum = rows7d
@@ -723,7 +725,7 @@ test('v1.9.0 Deliverable 2a: pricing coverage handles 0%, partial (<100%), and 1
   const h = createPanelHarness({ lang: 'en' })
   h.ui.renderHistory(hist0, { immediate: true })
   assert.equal(h.getEl('hCost').textContent, '—')
-  assert.equal(h.getEl('hCostSub').textContent, 'No public rates')
+  assert.equal(h.getEl('hCostSub').textContent, 'No official API rate')
   assert.equal(h.getEl('hCostSub').style.display, 'block')
   assert.doesNotMatch(h.getEl('hCost').textContent, /\$0/)
 
@@ -740,19 +742,23 @@ test('v1.9.0 Deliverable 2a: pricing coverage handles 0%, partial (<100%), and 1
   assert.match(h.getEl('kpiCostTile').title, /80% of usage/)
   assert.doesNotMatch(h.getEl('hCostSub').textContent, CJK_RE)
 
-  // Models list displays "— Unpriced" for the custom model
+  // Models list displays "— No official API rate" for custom model & official API unit rate for priced model
   const modelCards = h.getEl('modelList').children
   const customCard = modelCards.find((c: any) => c._refs?.title?.textContent === 'my-local-llama-custom')
-  assert.ok(customCard)
+  const pricedCard = modelCards.find((c: any) => c._refs?.title?.textContent === 'claude-sonnet-4-5')
+  assert.ok(customCard && pricedCard)
   const visibleCustomCardText = customCard._refs.statsWrap.innerHTML.replace(/<[^>]+>/g, '')
-  assert.match(visibleCustomCardText, /— Unpriced/)
+  assert.match(visibleCustomCardText, /— No official API rate/)
   assert.doesNotMatch(visibleCustomCardText, /\$0\.00/)
+  assert.match(pricedCard._refs.statsWrap.innerHTML, /Official API rate \(per 1M tokens\): \$3 in · \$0\.3 cache read · \$3\.75 cache write · \$15 out/)
+  assert.match(pricedCard._refs.statsWrap.innerHTML, /API \$3\/\$0\.3\/\$15 per 1M/)
 
   // ZH check
   h.ui.applyPanelLanguage('zh', 'zh')
   h.ui.renderHistory(histPartial, { immediate: true })
-  assert.equal(h.getEl('hCostSub').textContent, '覆盖 80% 用量 · 1 个模型无单价')
-  assert.match(customCard._refs.statsWrap.innerHTML, /— 无公开单价/)
+  assert.equal(h.getEl('hCostSub').textContent, '覆盖 80% 用量 · 1 个模型无官方单价')
+  assert.match(customCard._refs.statsWrap.innerHTML, /— 无官方 API 单价/)
+  assert.match(pricedCard._refs.statsWrap.innerHTML, /原始官方 API 单价（每百万 Token）：输入 \$3 · 缓存读 \$0\.3 · 缓存写 \$3\.75 · 输出 \$15/)
 
   // Case 3: 100% priced -> clean cost, no partial subtext
   const histFull = buildUsageHistory([pricedSess], '365d', now)
@@ -948,44 +954,50 @@ test('v1.9.0 Deliverable 3: CSV export escapes RFC 4180, neutralizes formula inj
   assert.equal(sidebar.ui.neutralizeCsvFormula('\r=1'), "'\r=1")
   assert.equal(sidebar.ui.neutralizeCsvFormula('normal-project'), 'normal-project')
 
-  const resSaved = await sidebar.ui.exportHistoryCsv()
+  const resSaved = await sidebar.ui.exportHistoryCsv('all')
   assert.equal(resSaved.status, 'saved')
   assert.equal(resSaved.method, 'files.saveAs')
   assert.equal(saveAsCalls.length, 1)
   assert.equal(saveAsCalls[0].mimeType, 'text/csv;charset=utf-8')
-  assert.match(saveAsCalls[0].suggestedName, /^orca-turn-metrics-7d-\d{4}-\d{2}-\d{2}\.csv$/)
+  assert.match(saveAsCalls[0].suggestedName, /^turn-metrics-7d-all-\d{4}-\d{2}-\d{2}\.csv$/)
   assert.ok(saveAsCalls[0].data.startsWith('\uFEFF'))
   assert.equal(sidebar.getEl('exportFeedback').textContent, 'Exported CSV')
 
-  const parsedApi = parseCsvRows(saveAsCalls[0].data)
-  assert.ok(parsedApi[0].includes('est_api_value_usd'))
-  assert.ok(parsedApi[0].includes('pricing_coverage_pct'))
-  const modelRow = parsedApi.find((r) => r[0] === 'model')!
-  const projectRow = parsedApi.find((r) => r[0] === 'project')!
-  assert.equal(modelRow[2], "'+evil-model", 'formula prefix neutralized in model name')
-  assert.equal(projectRow[2], `'=CMD("calc"),"quoted"`, 'formula prefix & quotes escaped cleanly')
-  // Unpriced model leaves est_api_value_usd empty (never 0) and coverage 0
-  const usdIdx = parsedApi[0].indexOf('est_api_value_usd')
-  const covIdx = parsedApi[0].indexOf('pricing_coverage_pct')
-  assert.equal(modelRow[usdIdx], '')
-  assert.equal(modelRow[covIdx], '0')
+  const parsedModels = parseCsvRows(
+    sidebar.ui.buildHistoryCsv(hist, { scope: 'models', valueDisplayMode: 'api-value', lang: 'en' })
+  )
+  const parsedProjects = parseCsvRows(
+    sidebar.ui.buildHistoryCsv(hist, { scope: 'projects', valueDisplayMode: 'api-value', lang: 'en' })
+  )
+  assert.ok(parsedModels[0].includes('est_api_value_usd'))
+  assert.ok(parsedModels[0].includes('pricing_status'))
+  const modelRow = parsedModels.find((r) => r[0] === 'model')!
+  const projectRow = parsedProjects.find((r) => r[0] === 'project')!
+  assert.equal(modelRow[parsedModels[0].indexOf('model')], "'+evil-model", 'formula prefix neutralized in model name')
+  assert.equal(projectRow[parsedProjects[0].indexOf('project_name')], `'=CMD("calc"),"quoted"`, 'formula prefix & quotes escaped cleanly')
+  // Unpriced model leaves est_api_value_usd & official rates empty (never 0.00) and pricing_status = unpriced
+  assert.equal(modelRow[parsedModels[0].indexOf('est_api_value_usd')], '')
+  assert.equal(modelRow[parsedModels[0].indexOf('official_input_usd_per_1m')], '')
+  assert.equal(modelRow[parsedModels[0].indexOf('pricing_status')], 'unpriced')
 
   // Cancelled save dialog shows no error
   nextStatus = 'cancelled'
-  const resCancel = await sidebar.ui.exportHistoryCsv()
+  const resCancel = await sidebar.ui.exportHistoryCsv('daily')
   assert.equal(resCancel.status, 'cancelled')
 
   // 2. Popover path uses Blob download fallback & omits cost columns in Tokens Only mode
   const popover = createPanelHarness({ isPopover: true, lang: 'en' })
   popover.ui.renderHistory(hist, { immediate: true })
   await popover.ui.setValueDisplayMode('tokens-only')
-  const resBlob = await popover.ui.exportHistoryCsv()
+  const resBlob = await popover.ui.exportHistoryCsv('models')
   assert.equal(resBlob.status, 'saved')
   assert.equal(resBlob.method, 'blob')
   assert.equal(popover.blobDownloads.length, 1)
+  assert.match(popover.blobDownloads[0].filename, /^turn-metrics-7d-models-\d{4}-\d{2}-\d{2}\.csv$/)
   const parsedTokOnly = parseCsvRows(popover.blobDownloads[0].text)
   assert.ok(!parsedTokOnly[0].includes('est_api_value_usd'))
-  assert.ok(!parsedTokOnly[0].includes('pricing_coverage_pct'))
+  assert.ok(!parsedTokOnly[0].includes('official_input_usd_per_1m'))
+  assert.ok(!parsedTokOnly[0].includes('pricing_status'))
 })
 
 test('v1.9.0 Deliverable 4: manifest version 1.9.0, zero new capabilities, honest 365d/400 cap, EN/ZH parity & 64/256 bounds', () => {
@@ -1019,6 +1031,8 @@ test('v1.9.0 Deliverable 4: manifest version 1.9.0, zero new capabilities, hones
     h.i18n.formatUnattributedNotice('12.5k', 2, 'en'),
     h.i18n.formatPricingCoverageSub(85, 2, 'en'),
     h.i18n.formatPricingCoverageTitle(85, '85k', '100k', 2, 'en'),
+    h.i18n.formatOfficialModelRateShort({ input: 3, cached: 0.3, cacheWrite: 3.75, output: 15 }, 'en'),
+    h.i18n.formatOfficialModelRateTitle({ input: 3, cached: 0.3, cacheWrite: 3.75, output: 15 }, 'en'),
     h.i18n.formatProjectPartialCoverage(85, 'en')
   ]
   for (const s of enFormatted) {
@@ -1145,14 +1159,17 @@ test('v1.9.0 Hermes regression #1: cross-day session-only Hermes JSON marks tota
       assert.equal(hist.unattributedSessions, 2)
     }
 
-    // Verify CSV excludes them from daily/summary totals and lists unattributed row
+    // Verify CSV excludes them from daily/overview totals and lists unattributed_excluded row
     const h = createPanelHarness({ lang: 'en' })
     const hist7d = buildUsageHistory([sessA], '7d', now)
-    const rows = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { valueDisplayMode: 'api-value', lang: 'en' }))
-    const tokIdx = rows[0].indexOf('total_tokens')
-    const summaryRow = rows.find((r) => r[0] === 'summary')!
-    const unattrRow = rows.find((r) => r[0] === 'unattributed')!
-    assert.equal(Number(summaryRow[tokIdx]), 0)
+    const ovRows = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { scope: 'overview', valueDisplayMode: 'api-value', lang: 'en' }))
+    assert.equal(Number(ovRows[1][ovRows[0].indexOf('total_tokens')]), 0)
+    assert.equal(Number(ovRows[1][ovRows[0].indexOf('unattributed_tokens')]), 11_000)
+
+    const dailyRows = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { scope: 'daily', valueDisplayMode: 'api-value', lang: 'en' }))
+    const tokIdx = dailyRows[0].indexOf('total_tokens')
+    const unattrRow = dailyRows.find((r) => r[0] === 'unattributed_excluded')!
+    assert.ok(unattrRow)
     assert.equal(Number(unattrRow[tokIdx]), 11_000)
   })
 })
@@ -1253,15 +1270,260 @@ test('v1.9.0 Hermes regression #2: single-day multi-turn synthetic SQLite & JSON
     assert.equal(histCombined.projects[0].turnCount, 6)
 
     const h = createPanelHarness({ lang: 'en' })
-    const rows = parseCsvRows(h.ui.buildHistoryCsv(histCombined, { valueDisplayMode: 'tokens-only' }))
-    const turnsIdx = rows[0].indexOf('turns')
-    const todayRow = rows.find((r) => r[0] === 'daily' && r[1] === todayKey)!
-    const modelRow = rows.find((r) => r[0] === 'model')!
-    const projectRow = rows.find((r) => r[0] === 'project')!
-    const summaryRow = rows.find((r) => r[0] === 'summary')!
-    assert.equal(Number(todayRow[turnsIdx]), 6)
-    assert.equal(Number(modelRow[turnsIdx]), 6)
-    assert.equal(Number(projectRow[turnsIdx]), 6)
-    assert.equal(Number(summaryRow[turnsIdx]), 6)
+    const ovRows = parseCsvRows(h.ui.buildHistoryCsv(histCombined, { scope: 'overview', valueDisplayMode: 'tokens-only' }))
+    const dailyRows = parseCsvRows(h.ui.buildHistoryCsv(histCombined, { scope: 'daily', valueDisplayMode: 'tokens-only' }))
+    const projRows = parseCsvRows(h.ui.buildHistoryCsv(histCombined, { scope: 'projects', valueDisplayMode: 'tokens-only' }))
+    const modRows = parseCsvRows(h.ui.buildHistoryCsv(histCombined, { scope: 'models', valueDisplayMode: 'tokens-only' }))
+    assert.equal(Number(ovRows[1][ovRows[0].indexOf('turns')]), 6)
+    const todayRow = dailyRows.find((r) => r[0] === 'daily' && r[1] === todayKey)!
+    assert.equal(Number(todayRow[dailyRows[0].indexOf('turns')]), 6)
+    assert.equal(Number(projRows[1][projRows[0].indexOf('turns')]), 6)
+    assert.equal(Number(modRows[1][modRows[0].indexOf('turns')]), 6)
   })
+})
+
+test('v1.9.0 Official API Pricing: verified vendor list prices, router prefixes, and honest null for non-public aliases', () => {
+  // Official published vendor API list prices (strictly verified per 1M tokens)
+  assert.deepEqual(lookupModelPrice('claude-opus-5-5'), { input: 4, cached: 0.2, cacheWrite: 5, output: 20 })
+  assert.deepEqual(lookupModelPrice('claude-opus-5-5-fast'), { input: 8, cached: 0.4, cacheWrite: 10, output: 40 })
+  assert.deepEqual(lookupModelPrice('openrouter/anthropic/claude-sonnet-4-5'), { input: 3, cached: 0.3, cacheWrite: 3.75, output: 15 })
+  assert.deepEqual(lookupModelPrice('us.anthropic.claude-opus-4-6-v1:0'), { input: 5, cached: 0.5, cacheWrite: 6.25, output: 25 })
+  assert.deepEqual(lookupModelPrice('openai/gpt-5.4'), { input: 2.5, cached: 0.25, cacheWrite: 2.5, output: 15 })
+  assert.deepEqual(lookupModelPrice('gpt-5.4-mini'), { input: 0.75, cached: 0.075, cacheWrite: 0.75, output: 4.5 })
+  assert.deepEqual(lookupModelPrice('gpt-5.3-codex'), { input: 1.75, cached: 0.175, cacheWrite: 1.75, output: 14 })
+  assert.deepEqual(lookupModelPrice('gpt-6.3-astra'), { input: 8, cached: 0.4, cacheWrite: 10, output: 40 })
+  assert.deepEqual(lookupModelPrice('gpt-6.2-sol'), { input: 2, cached: 0.1, cacheWrite: 2.5, output: 10 })
+  assert.deepEqual(lookupModelPrice('google/gemini-4-neon-high'), { input: 3, cached: 0.15, cacheWrite: 3, output: 15 })
+  assert.deepEqual(lookupModelPrice('gemini-4-hydrogen-medium'), { input: 1.5, cached: 0.075, cacheWrite: 1.5, output: 7.5 })
+  assert.deepEqual(lookupModelPrice('gemini-3.8-flash-medium'), { input: 0.75, cached: 0.075, cacheWrite: 0.75, output: 3.75 })
+  assert.deepEqual(lookupModelPrice('gemini-3.1-pro-preview'), { input: 2, cached: 0.2, cacheWrite: 2, output: 12 })
+  assert.deepEqual(lookupModelPrice('deepseek/deepseek-v4.1-flash'), { input: 0.3, cached: 0.006, cacheWrite: 0.3, output: 1.2 })
+  assert.deepEqual(lookupModelPrice('zhipu/glm-5.3'), { input: 1.4, cached: 0.26, cacheWrite: 1.4, output: 4.4 })
+  assert.deepEqual(lookupModelPrice('moonshot/kimi-k2.6'), { input: 0.95, cached: 0.19, cacheWrite: 0.95, output: 4 })
+  assert.deepEqual(lookupModelPrice('qwen/qwen3-coder'), { input: 0.3, cached: 0.06, cacheWrite: 0.3, output: 1.2 })
+  assert.deepEqual(lookupModelPrice('x-ai/grok-4.7'), { input: 2, cached: 0.5, cacheWrite: 2, output: 6 })
+
+  // Strictly null for internal component IDs, private proxy aliases, free/promo aliases & local models
+  const mustBeNull = [
+    'gemini-flash-worker-agy',
+    'gemini-pro-orchestrator-neon',
+    'group/nyro-gpt',
+    'nyro-gpt',
+    'opencode-go',
+    'hungerg-free',
+    'seaglass-alpha-free',
+    'deepseek-v4-flash-promo',
+    'ollama/qwen3',
+    'lmstudio/llama-3.3',
+    'local/my-finetune',
+    'private/claude-sonnet-4-5',
+    '未知模型',
+    '<synthetic>'
+  ]
+  for (const id of mustBeNull) {
+    assert.equal(lookupModelPrice(id), null, `Expected ${id} to be honestly unpriced (null)`)
+  }
+})
+
+test('v1.9.0 Selectable 5-Scope CSV Export: strict reconciliation invariants across Overview, Daily, Projects, Models & All', async () => {
+  const now = new Date(2026, 11, 15, 15, 0, 0).getTime()
+  const day3Ago = now - 3 * DAY_MS
+  const day1Ago = now - 1 * DAY_MS
+
+  const s1 = buildSessionMetrics({
+    source: 'claude',
+    sessionId: 'csv-rec-1',
+    title: 'Project Alpha work',
+    cwd: 'E:/repos/alpha',
+    updatedAt: day1Ago,
+    turnCount: 2,
+    steps: [
+      {
+        turnIndex: 1,
+        startedAt: day3Ago - 1000,
+        endedAt: day3Ago,
+        model: 'claude-sonnet-4-5',
+        input: 100_000,
+        cached: 400_000,
+        cacheWrite: 50_000,
+        output: 20_000,
+        reasoning: 5_000
+      },
+      {
+        turnIndex: 2,
+        startedAt: day1Ago - 1000,
+        endedAt: day1Ago,
+        model: 'gpt-5.4',
+        input: 200_000,
+        cached: 300_000,
+        cacheWrite: 0,
+        output: 30_000,
+        reasoning: 0
+      }
+    ]
+  })!
+
+  const s2 = buildSessionMetrics({
+    source: 'antigravity',
+    sessionId: 'csv-rec-2',
+    title: 'Project Beta mixed',
+    cwd: 'E:/repos/beta',
+    updatedAt: now,
+    turnCount: 2,
+    steps: [
+      {
+        turnIndex: 1,
+        startedAt: now - 2000,
+        endedAt: now - 1000,
+        model: 'gemini-4-neon-high',
+        input: 50_000,
+        cached: 150_000,
+        cacheWrite: 0,
+        output: 10_000,
+        reasoning: 2_000
+      },
+      {
+        turnIndex: 2,
+        startedAt: now - 500,
+        endedAt: now,
+        model: 'gemini-flash-worker-agy',
+        input: 80_000,
+        cached: 20_000,
+        cacheWrite: 0,
+        output: 10_000,
+        reasoning: 0
+      }
+    ],
+    extraSessionTotals: {
+      input: 4_000,
+      cached: 5_000,
+      cacheWrite: 0,
+      output: 1_000,
+      reasoning: 0
+    }
+  })!
+
+  const hist = buildUsageHistory([s1, s2], '7d', now)
+  const saveAsCalls: any[] = []
+  const h = createPanelHarness({
+    isPopover: false,
+    lang: 'en',
+    rpcHandler: async (name) => (name === 'getHistory' ? hist : null),
+    saveAs: async (params) => {
+      saveAsCalls.push(params)
+      return { status: 'saved' }
+    }
+  })
+  h.ui.renderHistory(hist, { immediate: true })
+
+  // Verify dropdown menu toggle state
+  h.ui.setExportMenuOpen(true)
+  assert.equal(h.getEl('exportCsvBtn').getAttribute('aria-expanded'), 'true')
+  assert.equal(h.getEl('exportCsvMenu').hidden, false)
+  h.ui.setExportMenuOpen(false)
+  assert.equal(h.getEl('exportCsvBtn').getAttribute('aria-expanded'), 'false')
+  assert.equal(h.getEl('exportCsvMenu').hidden, true)
+
+  // Export all 5 scopes and verify descriptive filenames + UTF-8 BOM
+  for (const scope of ['all', 'overview', 'daily', 'projects', 'models'] as const) {
+    const res = await h.ui.exportHistoryCsv(scope)
+    assert.equal(res.status, 'saved')
+    assert.equal(res.scope, scope)
+    assert.match(res.suggestedName, new RegExp(`^turn-metrics-7d-${scope}-\\d{4}-\\d{2}-\\d{2}\\.csv$`))
+  }
+  assert.equal(saveAsCalls.length, 5)
+
+  // Parse each single-section CSV
+  const ovRows = parseCsvRows(saveAsCalls[1].data)
+  const dailyRows = parseCsvRows(saveAsCalls[2].data)
+  const projRows = parseCsvRows(saveAsCalls[3].data)
+  const modRows = parseCsvRows(saveAsCalls[4].data)
+
+  const ovTotalTokens = Number(ovRows[1][ovRows[0].indexOf('total_tokens')])
+  const ovUnattrTokens = Number(ovRows[1][ovRows[0].indexOf('unattributed_tokens')])
+  const ovUsd = Number(ovRows[1][ovRows[0].indexOf('est_api_value_usd')])
+  assert.equal(ovTotalTokens, hist.totalTokens)
+  assert.equal(ovUnattrTokens, 10_000)
+  assert.ok(Math.abs(ovUsd - (hist.estimatedCostUsd || 0)) < 0.0002)
+
+  // Invariant 1: Sum of daily rows === Overview totalTokens, plus unattributed_excluded === unattributedTokens
+  const dTokIdx = dailyRows[0].indexOf('total_tokens')
+  const dUsdIdx = dailyRows[0].indexOf('est_api_value_usd')
+  const dailyEntries = dailyRows.slice(1).filter((r) => r[0] === 'daily')
+  const dailyUnattr = dailyRows.slice(1).find((r) => r[0] === 'unattributed_excluded')!
+  assert.equal(dailyEntries.length, 7)
+  assert.equal(
+    dailyEntries.reduce((s, r) => s + Number(r[dTokIdx]), 0),
+    ovTotalTokens
+  )
+  assert.equal(Number(dailyUnattr[dTokIdx]), ovUnattrTokens)
+  const dailyUsdSum = dailyEntries.reduce((s, r) => s + (r[dUsdIdx] ? Number(r[dUsdIdx]) : 0), 0)
+  assert.ok(Math.abs(dailyUsdSum - ovUsd) < 0.001)
+
+  // Invariant 2: Sum of projects rows === Overview totalTokens & USD
+  const pTokIdx = projRows[0].indexOf('total_tokens')
+  const pUsdIdx = projRows[0].indexOf('est_api_value_usd')
+  const projEntries = projRows.slice(1).filter((r) => r[0] === 'project')
+  assert.equal(projEntries.length, 2)
+  assert.equal(
+    projEntries.reduce((s, r) => s + Number(r[pTokIdx]), 0),
+    ovTotalTokens
+  )
+  const projUsdSum = projEntries.reduce((s, r) => s + (r[pUsdIdx] ? Number(r[pUsdIdx]) : 0), 0)
+  assert.ok(Math.abs(projUsdSum - ovUsd) < 0.001)
+
+  // Invariant 3: Sum of models rows === Overview totalTokens & priced USD sum === Overview USD
+  const mNameIdx = modRows[0].indexOf('model')
+  const mTokIdx = modRows[0].indexOf('total_tokens')
+  const mInRateIdx = modRows[0].indexOf('official_input_usd_per_1m')
+  const mCacheRateIdx = modRows[0].indexOf('official_cached_usd_per_1m')
+  const mWriteRateIdx = modRows[0].indexOf('official_cache_write_usd_per_1m')
+  const mOutRateIdx = modRows[0].indexOf('official_output_usd_per_1m')
+  const mUsdIdx = modRows[0].indexOf('est_api_value_usd')
+  const mStatusIdx = modRows[0].indexOf('pricing_status')
+
+  const modelEntries = modRows.slice(1).filter((r) => r[0] === 'model')
+  const modelUnattr = modRows.slice(1).find((r) => r[0] === 'unattributed_excluded')!
+  assert.equal(modelEntries.length, 4)
+  assert.equal(
+    modelEntries.reduce((s, r) => s + Number(r[mTokIdx]), 0),
+    ovTotalTokens
+  )
+  assert.equal(Number(modelUnattr[mTokIdx]), ovUnattrTokens)
+
+  const pricedUsdSum = modelEntries
+    .filter((r) => r[mStatusIdx] === 'priced')
+    .reduce((s, r) => s + Number(r[mUsdIdx]), 0)
+  assert.ok(Math.abs(pricedUsdSum - ovUsd) < 0.001)
+
+  // Priced model shows exact official unit rates; unpriced model shows empty rates/USD + 'unpriced'
+  const claudeRow = modelEntries.find((r) => r[mNameIdx] === 'claude-sonnet-4-5')!
+  assert.equal(claudeRow[mInRateIdx], '3')
+  assert.equal(claudeRow[mCacheRateIdx], '0.3')
+  assert.equal(claudeRow[mWriteRateIdx], '3.75')
+  assert.equal(claudeRow[mOutRateIdx], '15')
+  assert.equal(claudeRow[mStatusIdx], 'priced')
+
+  const workerRow = modelEntries.find((r) => r[mNameIdx] === 'gemini-flash-worker-agy')!
+  assert.equal(workerRow[mInRateIdx], '')
+  assert.equal(workerRow[mCacheRateIdx], '')
+  assert.equal(workerRow[mWriteRateIdx], '')
+  assert.equal(workerRow[mOutRateIdx], '')
+  assert.equal(workerRow[mUsdIdx], '')
+  assert.equal(workerRow[mStatusIdx], 'unpriced')
+
+  // Invariant 4: 'all' CSV contains all 4 sections with exact section markers & identical content
+  const allCsv = saveAsCalls[0].data as string
+  assert.ok(allCsv.includes('section,Overview,range,7d,value_mode,api-value'))
+  assert.ok(allCsv.includes('\r\nsection,Daily\r\n'))
+  assert.ok(allCsv.includes('\r\nsection,Projects\r\n'))
+  assert.ok(allCsv.includes('\r\nsection,Models\r\n'))
+
+  // Invariant 5: Tokens Only omits USD & pricing columns across ALL 5 scopes
+  for (const scope of ['all', 'overview', 'daily', 'projects', 'models'] as const) {
+    const csvTok = h.ui.buildHistoryCsv(hist, { scope, valueDisplayMode: 'tokens-only', lang: 'en' })
+    assert.ok(!csvTok.includes('est_api_value_usd'), `Scope ${scope} must omit est_api_value_usd in tokens-only mode`)
+    assert.ok(!csvTok.includes('official_input_usd_per_1m'), `Scope ${scope} must omit official rates in tokens-only mode`)
+    assert.ok(!csvTok.includes('pricing_status'), `Scope ${scope} must omit pricing_status in tokens-only mode`)
+  }
 })

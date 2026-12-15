@@ -691,6 +691,7 @@ let cacheHealthClockOffset = 0
 let lastCacheHealthSyncAt = 0
 let cacheHealthTimer = null
 let chConfigOpen = false
+let exportMenuOpen = false
 let panelDisposed = false
 let collapsedSections = new Set()
 let collapseMutationSeq = 0
@@ -996,6 +997,10 @@ function applyStaticTranslations() {
     setTitleIfChanged(exportBtn, d.exportCsvTitle)
     setAttrIfChanged(exportBtn, 'aria-label', d.exportCsvTitle)
   }
+  const exportMenu = el('exportCsvMenu')
+  if (exportMenu) {
+    setAttrIfChanged(exportMenu, 'aria-label', d.exportCsvMenuAria)
+  }
   const feedbackEl = el('exportFeedback')
   if (feedbackEl && exportFeedbackKey && typeof d[exportFeedbackKey] === 'string') {
     setTextIfChanged(feedbackEl, d[exportFeedbackKey])
@@ -1265,6 +1270,7 @@ function setMainTab(tab, opts = {}) {
     stopCacheHealthTimer()
     void loadHistory(false)
   } else {
+    setExportMenuOpen(false)
     renderCacheHealth(cacheHealthBase)
     syncCacheHealthTimer()
   }
@@ -1972,9 +1978,21 @@ function renderModels(models, agents, opts = {}) {
 
       const showValue = valueDisplayMode !== 'tokens-only'
       let costPart = ''
+      let ratePart = ''
       if (showValue) {
         if (m.estimatedCostUsd != null) {
-          costPart = `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
+          const rateTitle = m.officialRate
+            ? I18N.formatOfficialModelRateTitle(m.officialRate, activeLang)
+            : ''
+          const rateShort = m.officialRate
+            ? I18N.formatOfficialModelRateShort(m.officialRate, activeLang)
+            : ''
+          costPart = rateTitle
+            ? `<span>${escapeHtml(d.cardCost)} <strong class="model-cost-val" title="${escapeHtml(rateTitle)}">${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
+            : `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
+          if (rateShort) {
+            ratePart = `<span class="model-rate-note" title="${escapeHtml(rateTitle)}">${escapeHtml(rateShort)}</span>`
+          }
         } else if (m.totalTokens > 0) {
           costPart = `<span>${escapeHtml(d.cardCost)} <span class="unpriced-tag" title="${escapeHtml(d.noPublicRatesTitle)}">${escapeHtml(d.unpricedModelCard)}</span></span>`
         }
@@ -1988,6 +2006,7 @@ function renderModels(models, agents, opts = {}) {
         `<span>${escapeHtml(d.cardCache)} <strong>${m.cachePct}%</strong></span>` +
         `<span>${escapeHtml(I18N.formatSessionsTurns(m.sessionCount, m.turnCount, activeLang))}</span>` +
         costPart +
+        ratePart +
         speedPart
 
       if (r.statsWrap._html !== statsHtml) {
@@ -2332,22 +2351,93 @@ function formatCsvUsd(usd) {
   return usd.toFixed(4)
 }
 
-function buildHistoryCsv(historyData, opts = {}) {
-  if (!historyData) return ''
-  const mode = normalizeValueDisplayModeUi(
-    opts.valueDisplayMode !== undefined ? opts.valueDisplayMode : valueDisplayMode
-  )
-  const includeCost = mode !== 'tokens-only'
-  const lang = opts.lang === 'zh' || opts.lang === 'en' ? opts.lang : activeLang
-  const normRange = normalizeHistoryRangeUi(historyData.range)
+function formatCsvRate(rate) {
+  if (rate == null || !Number.isFinite(rate) || rate < 0) return ''
+  return Number(rate.toFixed(6)).toString()
+}
+
+const CSV_EXPORT_SCOPES = ['all', 'overview', 'daily', 'projects', 'models']
+
+function normalizeCsvScope(scope) {
+  const s = typeof scope === 'string' ? scope.trim().toLowerCase() : ''
+  return CSV_EXPORT_SCOPES.includes(s) ? s : 'all'
+}
+
+function formatCsvRow(cells) {
+  return cells.map(escapeCsvCell).join(',')
+}
+
+function buildOverviewCsvLines(historyData, normRange, includeCost) {
+  const headers = [
+    'range',
+    'scan_window_days',
+    'per_source_session_cap',
+    'sessions',
+    'turns',
+    'active_days',
+    'current_streak_days',
+    'longest_streak_days',
+    'input_tokens',
+    'cache_read_tokens',
+    'cache_write_tokens',
+    'output_tokens',
+    'reasoning_tokens',
+    'total_tokens',
+    'cache_hit_pct',
+    'cache_saved_tokens',
+    'unattributed_tokens',
+    'unattributed_sessions'
+  ]
+  if (includeCost) {
+    headers.push(
+      'est_api_value_usd',
+      'pricing_coverage_pct',
+      'priced_tokens',
+      'unpriced_tokens',
+      'unpriced_model_count'
+    )
+  }
+  const cov = historyData.pricingCoverage
+  const totalTok = historyData.totalTokens || 0
+  const row = [
+    normRange,
+    historyData.scanWindowDays || 365,
+    historyData.perSourceSessionCap || 400,
+    historyData.sessionCount || 0,
+    historyData.turnCount || 0,
+    historyData.activeDays || 0,
+    historyData.currentStreakDays || 0,
+    historyData.longestStreakDays || 0,
+    historyData.inputTokens || 0,
+    historyData.cachedTokens || 0,
+    historyData.cacheWriteTokens || 0,
+    historyData.outputTokens || 0,
+    historyData.reasoningTokens || 0,
+    totalTok,
+    historyData.cachePct || 0,
+    historyData.cacheSavedTokens || 0,
+    historyData.unattributedTokens || 0,
+    historyData.unattributedSessions || 0
+  ]
+  if (includeCost) {
+    row.push(
+      formatCsvUsd(historyData.estimatedCostUsd),
+      totalTok > 0 && cov ? cov.coveragePct : '',
+      cov ? cov.pricedTokens : 0,
+      cov ? cov.unpricedTokens : 0,
+      cov ? cov.unpricedModelCount : 0
+    )
+  }
+  return [formatCsvRow(headers), formatCsvRow(row)]
+}
+
+function buildDailyCsvLines(historyData, normRange, includeCost, lang) {
   const rangeDays =
     normRange === '7d' ? 7 : normRange === '30d' ? 30 : normRange === '90d' ? 90 : 365
-
   const headers = [
     'row_type',
     'date',
-    'name',
-    'agents',
+    'models',
     'sessions',
     'turns',
     'input_tokens',
@@ -2361,23 +2451,17 @@ function buildHistoryCsv(historyData, opts = {}) {
   if (includeCost) {
     headers.push('est_api_value_usd', 'pricing_coverage_pct')
   }
-
-  const rows = [headers.map(escapeCsvCell).join(',')]
-  const pushRow = (cells) => {
-    rows.push(cells.map(escapeCsvCell).join(','))
-  }
-
+  const lines = [formatCsvRow(headers)]
   const allDays = Array.isArray(historyData.heatmapDays) ? historyData.heatmapDays : []
   const scopedDays = allDays.slice(-rangeDays)
   for (const day of scopedDays) {
     const dayModels = Array.isArray(day.models)
       ? day.models.map((m) => I18N.translateModelName(m, lang)).join('; ')
       : ''
-    const base = [
+    const cells = [
       'daily',
       day.date || '',
       dayModels,
-      '',
       day.sessions || 0,
       day.turns || 0,
       day.inputTokens || 0,
@@ -2390,16 +2474,123 @@ function buildHistoryCsv(historyData, opts = {}) {
     ]
     if (includeCost) {
       const cov = day.pricingCoverage
-      base.push(
+      cells.push(
         formatCsvUsd(day.estimatedCostUsd),
         (day.totalTokens || 0) > 0 && cov ? cov.coveragePct : ''
       )
     }
-    pushRow(base)
+    lines.push(formatCsvRow(cells))
   }
+  if ((historyData.unattributedTokens || 0) > 0) {
+    const unattrCells = [
+      'unattributed_excluded',
+      'unknown',
+      'UNATTRIBUTED_EXCLUDED',
+      historyData.unattributedSessions || 0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      historyData.unattributedTokens || 0,
+      0
+    ]
+    if (includeCost) {
+      unattrCells.push('', '')
+    }
+    lines.push(formatCsvRow(unattrCells))
+  }
+  return lines
+}
 
+function buildProjectsCsvLines(historyData, normRange, includeCost, lang) {
+  const headers = [
+    'row_type',
+    'range',
+    'project_name',
+    'project_path',
+    'agents',
+    'models',
+    'sessions',
+    'turns',
+    'input_tokens',
+    'cache_read_tokens',
+    'cache_write_tokens',
+    'output_tokens',
+    'reasoning_tokens',
+    'total_tokens',
+    'share_pct',
+    'cache_hit_pct'
+  ]
+  if (includeCost) {
+    headers.push('est_api_value_usd', 'pricing_coverage_pct')
+  }
+  const lines = [formatCsvRow(headers)]
+  for (const p of historyData.projects || []) {
+    const projModels = Array.isArray(p.models)
+      ? p.models.map((m) => I18N.translateModelName(m, lang)).join('; ')
+      : ''
+    const cells = [
+      'project',
+      normRange,
+      I18N.translateProjectName(p.projectKey, p.projectName, lang),
+      p.projectPath || '',
+      Array.isArray(p.sources) ? p.sources.join(';') : '',
+      projModels,
+      p.sessionCount || 0,
+      p.turnCount || 0,
+      p.input || 0,
+      p.cached || 0,
+      p.cacheWrite || 0,
+      p.output || 0,
+      p.reasoning || 0,
+      p.totalTokens || 0,
+      p.sharePct || 0,
+      p.cachePct || 0
+    ]
+    if (includeCost) {
+      const cov = p.pricingCoverage
+      cells.push(
+        formatCsvUsd(p.estimatedCostUsd),
+        (p.totalTokens || 0) > 0 && cov ? cov.coveragePct : ''
+      )
+    }
+    lines.push(formatCsvRow(cells))
+  }
+  return lines
+}
+
+function buildModelsCsvLines(historyData, normRange, includeCost, lang) {
+  const headers = [
+    'row_type',
+    'range',
+    'model',
+    'agents',
+    'sessions',
+    'turns',
+    'input_tokens',
+    'cache_read_tokens',
+    'cache_write_tokens',
+    'output_tokens',
+    'reasoning_tokens',
+    'total_tokens',
+    'share_pct',
+    'cache_hit_pct'
+  ]
+  if (includeCost) {
+    headers.push(
+      'official_input_usd_per_1m',
+      'official_cached_usd_per_1m',
+      'official_cache_write_usd_per_1m',
+      'official_output_usd_per_1m',
+      'est_api_value_usd',
+      'pricing_status'
+    )
+  }
+  const lines = [formatCsvRow(headers)]
   for (const m of historyData.models || []) {
-    const base = [
+    const cells = [
       'model',
       normRange,
       I18N.translateModelName(m.model, lang),
@@ -2412,71 +2603,26 @@ function buildHistoryCsv(historyData, opts = {}) {
       m.output || 0,
       m.reasoning || 0,
       m.totalTokens || 0,
+      m.sharePct || 0,
       m.cachePct || 0
     ]
     if (includeCost) {
-      const cov = m.pricingCoverage
-      base.push(
-        formatCsvUsd(m.estimatedCostUsd),
-        (m.totalTokens || 0) > 0 && cov ? cov.coveragePct : m.hasPublicRate ? 100 : 0
+      const rate = m.officialRate || null
+      const isPriced = Boolean(m.hasPublicRate && (rate || m.estimatedCostUsd != null))
+      cells.push(
+        rate ? formatCsvRate(rate.input) : '',
+        rate ? formatCsvRate(rate.cached) : '',
+        rate ? formatCsvRate(rate.cacheWrite) : '',
+        rate ? formatCsvRate(rate.output) : '',
+        isPriced ? formatCsvUsd(m.estimatedCostUsd) : '',
+        isPriced ? 'priced' : 'unpriced'
       )
     }
-    pushRow(base)
+    lines.push(formatCsvRow(cells))
   }
-
-  for (const p of historyData.projects || []) {
-    const base = [
-      'project',
-      normRange,
-      I18N.translateProjectName(p.projectKey, p.projectName, lang),
-      Array.isArray(p.sources) ? p.sources.join(';') : '',
-      p.sessionCount || 0,
-      p.turnCount || 0,
-      p.input || 0,
-      p.cached || 0,
-      p.cacheWrite || 0,
-      p.output || 0,
-      p.reasoning || 0,
-      p.totalTokens || 0,
-      p.cachePct || 0
-    ]
-    if (includeCost) {
-      const cov = p.pricingCoverage
-      base.push(
-        formatCsvUsd(p.estimatedCostUsd),
-        (p.totalTokens || 0) > 0 && cov ? cov.coveragePct : ''
-      )
-    }
-    pushRow(base)
-  }
-
-  const summaryBase = [
-    'summary',
-    normRange,
-    'TOTAL',
-    '',
-    historyData.sessionCount || 0,
-    historyData.turnCount || 0,
-    historyData.inputTokens || 0,
-    historyData.cachedTokens || 0,
-    historyData.cacheWriteTokens || 0,
-    historyData.outputTokens || 0,
-    historyData.reasoningTokens || 0,
-    historyData.totalTokens || 0,
-    historyData.cachePct || 0
-  ]
-  if (includeCost) {
-    const cov = historyData.pricingCoverage
-    summaryBase.push(
-      formatCsvUsd(historyData.estimatedCostUsd),
-      (historyData.totalTokens || 0) > 0 && cov ? cov.coveragePct : ''
-    )
-  }
-  pushRow(summaryBase)
-
   if ((historyData.unattributedTokens || 0) > 0) {
-    const unattrBase = [
-      'unattributed',
+    const unattrCells = [
+      'unattributed_excluded',
       'unknown',
       'UNATTRIBUTED_EXCLUDED',
       '',
@@ -2488,15 +2634,76 @@ function buildHistoryCsv(historyData, opts = {}) {
       0,
       0,
       historyData.unattributedTokens || 0,
+      0,
       0
     ]
     if (includeCost) {
-      unattrBase.push('', '')
+      unattrCells.push('', '', '', '', '', 'unattributed')
     }
-    pushRow(unattrBase)
+    lines.push(formatCsvRow(unattrCells))
+  }
+  return lines
+}
+
+function buildHistoryCsv(historyData, opts = {}) {
+  if (!historyData) return ''
+  const mode = normalizeValueDisplayModeUi(
+    opts.valueDisplayMode !== undefined ? opts.valueDisplayMode : valueDisplayMode
+  )
+  const includeCost = mode !== 'tokens-only'
+  const lang = opts.lang === 'zh' || opts.lang === 'en' ? opts.lang : activeLang
+  const normRange = normalizeHistoryRangeUi(historyData.range)
+  const scope = normalizeCsvScope(opts.scope)
+
+  let lines
+  if (scope === 'overview') {
+    lines = buildOverviewCsvLines(historyData, normRange, includeCost)
+  } else if (scope === 'daily') {
+    lines = buildDailyCsvLines(historyData, normRange, includeCost, lang)
+  } else if (scope === 'projects') {
+    lines = buildProjectsCsvLines(historyData, normRange, includeCost, lang)
+  } else if (scope === 'models') {
+    lines = buildModelsCsvLines(historyData, normRange, includeCost, lang)
+  } else {
+    lines = [
+      formatCsvRow(['section', 'Overview', 'range', normRange, 'value_mode', mode]),
+      ...buildOverviewCsvLines(historyData, normRange, includeCost),
+      '',
+      formatCsvRow(['section', 'Daily']),
+      ...buildDailyCsvLines(historyData, normRange, includeCost, lang),
+      '',
+      formatCsvRow(['section', 'Projects']),
+      ...buildProjectsCsvLines(historyData, normRange, includeCost, lang),
+      '',
+      formatCsvRow(['section', 'Models']),
+      ...buildModelsCsvLines(historyData, normRange, includeCost, lang)
+    ]
   }
 
-  return `\uFEFF${rows.join('\r\n')}\r\n`
+  return `\uFEFF${lines.join('\r\n')}\r\n`
+}
+
+function setExportMenuOpen(open) {
+  exportMenuOpen = Boolean(open)
+  const btn = el('exportCsvBtn')
+  const menu = el('exportCsvMenu')
+  if (btn) {
+    setAttrIfChanged(btn, 'aria-expanded', exportMenuOpen ? 'true' : 'false')
+  }
+  if (!menu) return
+  if (exportMenuOpen) {
+    menu.hidden = false
+    if (btn && typeof btn.getBoundingClientRect === 'function') {
+      const rect = btn.getBoundingClientRect()
+      const menuWidth = 220
+      const alignLeft = rect.right < menuWidth + 12
+      menu.classList.toggle('align-left', alignLeft)
+    } else {
+      menu.classList.remove('align-left')
+    }
+  } else {
+    menu.hidden = true
+  }
 }
 
 function showExportFeedback(key, tone = 'ok') {
@@ -2542,17 +2749,20 @@ function triggerBrowserBlobDownload(filename, csvText) {
   }, 1000)
 }
 
-async function exportHistoryCsv() {
+async function exportHistoryCsv(scopeInput = 'all') {
+  const normScope = normalizeCsvScope(scopeInput)
+  setExportMenuOpen(false)
   if (!lastHistory) {
     showExportFeedback('exportCsvNoData', 'err')
-    return { status: 'empty' }
+    return { status: 'empty', scope: normScope }
   }
   const normRange = normalizeHistoryRangeUi(lastHistory.range)
   const allDays = Array.isArray(lastHistory.heatmapDays) ? lastHistory.heatmapDays : []
   const lastDate = allDays.length > 0 && allDays[allDays.length - 1]?.date ? allDays[allDays.length - 1].date : 'export'
-  const suggestedName = `orca-turn-metrics-${normRange}-${lastDate}.csv`
+  const suggestedName = `turn-metrics-${normRange}-${normScope}-${lastDate}.csv`
   // Build CSV synchronously inside the click handler before awaiting so host files.saveAs keeps user activation.
   const csvText = buildHistoryCsv(lastHistory, {
+    scope: normScope,
     valueDisplayMode,
     lang: activeLang
   })
@@ -2578,19 +2788,19 @@ async function exportHistoryCsv() {
               data: csvText
             })
         if (res && res.status === 'cancelled') {
-          return { status: 'cancelled', method: 'files.saveAs' }
+          return { status: 'cancelled', method: 'files.saveAs', scope: normScope }
         }
         showExportFeedback('exportCsvSaved', 'ok')
-        return { status: 'saved', method: 'files.saveAs', suggestedName }
+        return { status: 'saved', method: 'files.saveAs', scope: normScope, suggestedName }
       } catch (err) {
         const code = err && typeof err === 'object' ? err.code : ''
         if (code === 'cancelled') {
-          return { status: 'cancelled', method: 'files.saveAs' }
+          return { status: 'cancelled', method: 'files.saveAs', scope: normScope }
         }
         // Only fall back to browser download when host saveAs is unavailable in this frame.
         if (code !== 'not_permitted' && code !== 'unknown_method' && code !== 'unavailable') {
           showExportFeedback('exportCsvFailed', 'err')
-          return { status: 'failed', method: 'files.saveAs' }
+          return { status: 'failed', method: 'files.saveAs', scope: normScope }
         }
       }
     }
@@ -2599,10 +2809,10 @@ async function exportHistoryCsv() {
   try {
     triggerBrowserBlobDownload(suggestedName, csvText)
     showExportFeedback('exportCsvSaved', 'ok')
-    return { status: 'saved', method: 'blob', suggestedName }
+    return { status: 'saved', method: 'blob', scope: normScope, suggestedName }
   } catch {
     showExportFeedback('exportCsvFailed', 'err')
-    return { status: 'failed', method: 'blob' }
+    return { status: 'failed', method: 'blob', scope: normScope }
   }
 }
 
@@ -3856,6 +4066,8 @@ window.TurnMetricsUI = {
   getValueDisplayMode,
   neutralizeCsvFormula,
   escapeCsvCell,
+  normalizeCsvScope,
+  setExportMenuOpen,
   buildHistoryCsv,
   exportHistoryCsv,
   tweener,
@@ -3909,6 +4121,11 @@ async function init() {
 
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
+        if (exportMenuOpen) {
+          setExportMenuOpen(false)
+          el('exportCsvBtn')?.focus?.()
+          return
+        }
         if (chConfigOpen) {
           setChConfigEditorOpen(false)
           return
@@ -4069,10 +4286,46 @@ async function init() {
   }
 
   const exportCsvBtnEl = el('exportCsvBtn')
+  const exportCsvMenuEl = el('exportCsvMenu')
+  const exportMenuWrapEl = el('exportMenuWrap')
   if (exportCsvBtnEl) {
-    exportCsvBtnEl.addEventListener('click', () => {
-      void exportHistoryCsv()
+    exportCsvBtnEl.addEventListener('click', (ev) => {
+      ev.stopPropagation?.()
+      setExportMenuOpen(!exportMenuOpen)
     })
+  }
+  if (exportCsvMenuEl) {
+    exportCsvMenuEl.addEventListener('click', (ev) => {
+      const item =
+        typeof ev.target?.closest === 'function'
+          ? ev.target.closest('button[data-export-scope]')
+          : null
+      if (!item) return
+      ev.stopPropagation?.()
+      void exportHistoryCsv(item.dataset.exportScope)
+    })
+  }
+  if (typeof document.addEventListener === 'function') {
+    const onOutsideExportClick = (ev) => {
+      if (!exportMenuOpen) return
+      if (exportMenuWrapEl && typeof exportMenuWrapEl.contains === 'function' && exportMenuWrapEl.contains(ev.target)) {
+        return
+      }
+      setExportMenuOpen(false)
+    }
+    const onGlobalExportKeydown = (ev) => {
+      if (ev.key === 'Escape' && exportMenuOpen) {
+        ev.preventDefault?.()
+        setExportMenuOpen(false)
+        exportCsvBtnEl?.focus?.()
+      }
+    }
+    document.addEventListener('click', onOutsideExportClick)
+    cleanupCallbacks.push(() => document.removeEventListener?.('click', onOutsideExportClick))
+    if (!IS_POPOVER) {
+      document.addEventListener('keydown', onGlobalExportKeydown)
+      cleanupCallbacks.push(() => document.removeEventListener?.('keydown', onGlobalExportKeydown))
+    }
   }
 
   el('scopeCtrl').addEventListener('click', async (ev) => {

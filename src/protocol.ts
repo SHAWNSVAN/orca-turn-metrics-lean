@@ -279,6 +279,13 @@ export interface UnattributedUsage {
   turns: number
 }
 
+export interface ModelPricePerM {
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+}
+
 export interface PricingCoverage {
   pricedTokens: number
   unpricedTokens: number
@@ -401,6 +408,7 @@ export interface ModelUsageSummary {
   avgTps: number | null
   estimatedCostUsd: number | null
   hasPublicRate: boolean
+  officialRate: ModelPricePerM | null
   pricingCoverage: PricingCoverage
   sharePct: number
 }
