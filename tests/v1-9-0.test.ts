@@ -9,6 +9,7 @@ import vm from 'node:vm'
 import { clearClaudeCache, getClaudeCacheStats, parseClaudeFile } from '../src/adapters/claude.ts'
 import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
 import { clearHermesFileCaches, parseHermesFile, scanHermesDb } from '../src/adapters/hermes.ts'
+import { parsePiFile } from '../src/adapters/pi.ts'
 import {
   HISTORY_PER_SOURCE_SESSION_CAP,
   HISTORY_SCAN_WINDOW_DAYS,
@@ -22,6 +23,7 @@ import {
   STATUS_BAR_TEXT_MAX_LEN,
   STATUS_BAR_TOOLTIP_MAX_LEN,
   formatStatusBarText,
+  normalizeModelName,
   normalizeValueDisplayMode,
   type MetricsStatePayload,
   type SessionMetrics
@@ -1526,4 +1528,145 @@ test('v1.9.0 Selectable 5-Scope CSV Export: strict reconciliation invariants acr
     assert.ok(!csvTok.includes('official_input_usd_per_1m'), `Scope ${scope} must omit official rates in tokens-only mode`)
     assert.ok(!csvTok.includes('pricing_status'), `Scope ${scope} must omit pricing_status in tokens-only mode`)
   }
+})
+
+test('v1.9.0 Pricing regression #1: :free and local/private prefixes survive normalizeModelName -> adapter -> history -> CSV as unpriced', async () => {
+  // Direct normalization checks
+  assert.equal(normalizeModelName('openrouter/qwen/qwen3-coder:free'), 'qwen3-coder:free')
+  assert.equal(normalizeModelName('openrouter/qwen/qwen3-coder-2025-07-01:free'), 'qwen3-coder:free')
+  assert.equal(normalizeModelName('ollama/qwen3'), 'ollama/qwen3')
+  assert.equal(normalizeModelName('ollama/library/qwen3:latest'), 'ollama/qwen3')
+  assert.equal(normalizeModelName('lmstudio/qwen2.5-coder'), 'lmstudio/qwen2.5-coder')
+  assert.equal(normalizeModelName('vllm/deepseek-v3'), 'vllm/deepseek-v3')
+  assert.equal(normalizeModelName('group/nyro-gpt'), 'group/nyro-gpt')
+  assert.equal(normalizeModelName('private/claude-sonnet-4-5'), 'private/claude-sonnet-4-5')
+  // Paid router prefixes still resolve cleanly to canonical vendor model name
+  assert.equal(normalizeModelName('openrouter/openai/gpt-5'), 'gpt-5')
+  assert.equal(normalizeModelName('openrouter/anthropic/claude-sonnet-4-5-20250929'), 'claude-sonnet-4-5')
+
+  assert.equal(lookupModelPrice(normalizeModelName('openrouter/qwen/qwen3-coder:free')), null)
+  assert.equal(lookupModelPrice(normalizeModelName('ollama/qwen3')), null)
+  assert.equal(lookupModelPrice(normalizeModelName('lmstudio/qwen2.5-coder')), null)
+  assert.equal(lookupModelPrice(normalizeModelName('vllm/deepseek-v3')), null)
+  assert.deepEqual(lookupModelPrice(normalizeModelName('openrouter/openai/gpt-5')), {
+    input: 1.25,
+    cached: 0.125,
+    cacheWrite: 1.25,
+    output: 10
+  })
+
+  // End-to-end through real pi JSONL adapter -> buildUsageHistory -> UI -> Models CSV
+  await withTempDir((dir) => {
+    const now = new Date(2026, 11, 15, 16, 0, 0).getTime()
+    const file = path.join(dir, 'free-and-local.jsonl')
+    const lines = [
+      JSON.stringify({ type: 'session', id: 'free-local-1', cwd: 'E:/repos/local-check' }),
+      JSON.stringify({ type: 'message', timestamp: new Date(now - 30_000).toISOString(), message: { role: 'user', content: 'Run free model' } }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(now - 25_000).toISOString(),
+        message: {
+          role: 'assistant',
+          model: 'openrouter/qwen/qwen3-coder:free',
+          usage: { input: 20_000, cacheRead: 10_000, output: 5_000 }
+        }
+      }),
+      JSON.stringify({ type: 'message', timestamp: new Date(now - 20_000).toISOString(), message: { role: 'user', content: 'Run ollama model' } }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(now - 15_000).toISOString(),
+        message: {
+          role: 'assistant',
+          model: 'ollama/qwen3',
+          usage: { input: 15_000, cacheRead: 5_000, output: 5_000 }
+        }
+      }),
+      JSON.stringify({ type: 'message', timestamp: new Date(now - 10_000).toISOString(), message: { role: 'user', content: 'Run paid router model' } }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(now - 5_000).toISOString(),
+        message: {
+          role: 'assistant',
+          provider: 'openrouter',
+          model: 'openai/gpt-5',
+          usage: { input: 30_000, cacheRead: 0, output: 10_000 }
+        }
+      })
+    ].join('\n') + '\n'
+    fs.writeFileSync(file, lines, 'utf8')
+
+    const sess = parsePiFile(file, now)!
+    assert.ok(sess)
+    const hist = buildUsageHistory([sess], '7d', now)
+    assert.equal(hist.totalTokens, 100_000)
+    // Only gpt-5 (40,000 / 100,000 = 40%) is priced; free & ollama (60,000) MUST stay unpriced!
+    assert.equal(hist.pricingCoverage.pricedTokens, 40_000)
+    assert.equal(hist.pricingCoverage.unpricedTokens, 60_000)
+    assert.equal(hist.pricingCoverage.unpricedModelCount, 2)
+    assert.equal(hist.pricingCoverage.coveragePct, 40)
+
+    const freeModel = hist.models.find((m) => m.model === 'qwen3-coder:free')!
+    const ollamaModel = hist.models.find((m) => m.model === 'ollama/qwen3')!
+    const paidModel = hist.models.find((m) => m.model === 'gpt-5')!
+    assert.ok(freeModel && ollamaModel && paidModel)
+    assert.equal(freeModel.hasPublicRate, false)
+    assert.equal(freeModel.officialRate, null)
+    assert.equal(freeModel.estimatedCostUsd, null)
+    assert.equal(ollamaModel.hasPublicRate, false)
+    assert.equal(ollamaModel.officialRate, null)
+    assert.equal(ollamaModel.estimatedCostUsd, null)
+    assert.equal(paidModel.hasPublicRate, true)
+    assert.ok(paidModel.estimatedCostUsd != null && paidModel.estimatedCostUsd > 0)
+
+    const h = createPanelHarness({ lang: 'en' })
+    const modRows = parseCsvRows(h.ui.buildHistoryCsv(hist, { scope: 'models', valueDisplayMode: 'api-value', lang: 'en' }))
+    const nameIdx = modRows[0].indexOf('model')
+    const usdIdx = modRows[0].indexOf('est_api_value_usd')
+    const inRateIdx = modRows[0].indexOf('official_input_usd_per_1m')
+    const statusIdx = modRows[0].indexOf('pricing_status')
+    const csvFree = modRows.find((r) => r[nameIdx] === 'qwen3-coder:free')!
+    const csvOllama = modRows.find((r) => r[nameIdx] === 'ollama/qwen3')!
+    const csvPaid = modRows.find((r) => r[nameIdx] === 'gpt-5')!
+    assert.equal(csvFree[statusIdx], 'unpriced')
+    assert.equal(csvFree[usdIdx], '')
+    assert.equal(csvFree[inRateIdx], '')
+    assert.equal(csvOllama[statusIdx], 'unpriced')
+    assert.equal(csvOllama[usdIdx], '')
+    assert.equal(csvOllama[inRateIdx], '')
+    assert.equal(csvPaid[statusIdx], 'priced')
+    assert.equal(csvPaid[inRateIdx], '1.25')
+  })
+})
+
+test('v1.9.0 Pricing regression #2: no rule shadowing across Claude Opus 4.7/4.8, Fable 5.2, GPT Pro/Mini/Luna, o4-mini, GLM-5.3-FlashX & MiniMax-M3.1-Flash', () => {
+  // Claude Opus 4.7 / 4.8 vs Opus 4 / 4.1, plus Fable 5.2
+  assert.deepEqual(lookupModelPrice('claude-opus-4-7'), { input: 5, cached: 0.5, cacheWrite: 6.25, output: 25 })
+  assert.deepEqual(lookupModelPrice('claude-opus-4-8'), { input: 5, cached: 0.5, cacheWrite: 6.25, output: 25 })
+  assert.deepEqual(lookupModelPrice('claude-opus-4-1'), { input: 15, cached: 1.5, cacheWrite: 18.75, output: 75 })
+  assert.deepEqual(lookupModelPrice('claude-opus-4'), { input: 15, cached: 1.5, cacheWrite: 18.75, output: 75 })
+  assert.deepEqual(lookupModelPrice('claude-fable-5-2'), { input: 8, cached: 0.2, cacheWrite: 10, output: 40 })
+
+  // OpenAI Pro tiers (not shadowed by base gpt-5.* rules) + gpt-6-luna
+  assert.deepEqual(lookupModelPrice('gpt-5.5-pro'), { input: 30, cached: 30, cacheWrite: 30, output: 180 })
+  assert.deepEqual(lookupModelPrice('gpt-5.4-pro'), { input: 30, cached: 30, cacheWrite: 30, output: 180 })
+  assert.deepEqual(lookupModelPrice('gpt-5.2-pro'), { input: 21, cached: 21, cacheWrite: 21, output: 168 })
+  assert.deepEqual(lookupModelPrice('gpt-5-pro'), { input: 15, cached: 15, cacheWrite: 15, output: 120 })
+  assert.deepEqual(lookupModelPrice('gpt-5.5'), { input: 5, cached: 0.5, cacheWrite: 5, output: 30 })
+  assert.deepEqual(lookupModelPrice('gpt-6-luna'), { input: 0.1, cached: 0.01, cacheWrite: 0.1, output: 0.5 })
+
+  // o4-mini, o3-mini, and gpt-5.1-codex-mini (not shadowed by gpt-5.1 or gpt-5-mini)
+  assert.deepEqual(lookupModelPrice('o4-mini'), { input: 1.1, cached: 0.275, cacheWrite: 1.1, output: 4.4 })
+  assert.deepEqual(lookupModelPrice('o3-mini'), { input: 1.1, cached: 0.55, cacheWrite: 1.1, output: 4.4 })
+  assert.deepEqual(lookupModelPrice('gpt-5.1-codex-mini'), { input: 0.25, cached: 0.025, cacheWrite: 0.25, output: 2 })
+  assert.deepEqual(lookupModelPrice('gpt-5-codex-mini'), { input: 0.25, cached: 0.025, cacheWrite: 0.25, output: 2 })
+  assert.deepEqual(lookupModelPrice('gpt-5.1-codex'), { input: 1.25, cached: 0.125, cacheWrite: 1.25, output: 10 })
+
+  // GLM-5.3-FlashX & MiniMax-M3.1-Flash (not shadowed by base glm-5.3 or minimax-m3.1)
+  assert.deepEqual(lookupModelPrice('glm-5.3-flashx'), { input: 0.37, cached: 0.075, cacheWrite: 0.37, output: 1.25 })
+  assert.deepEqual(lookupModelPrice('GLM-5.3-FlashX'), { input: 0.37, cached: 0.075, cacheWrite: 0.37, output: 1.25 })
+  assert.deepEqual(lookupModelPrice('glm-5.3-flash'), { input: 0.15, cached: 0.03, cacheWrite: 0.15, output: 0.5 })
+  assert.deepEqual(lookupModelPrice('glm-5.3'), { input: 1.4, cached: 0.26, cacheWrite: 1.4, output: 4.4 })
+  assert.deepEqual(lookupModelPrice('minimax-m3.1-flash'), { input: 0.15, cached: 0.015, cacheWrite: 0.15, output: 0.6 })
+  assert.deepEqual(lookupModelPrice('MiniMax-M3.1-Flash'), { input: 0.15, cached: 0.015, cacheWrite: 0.15, output: 0.6 })
+  assert.deepEqual(lookupModelPrice('minimax-m3.1'), { input: 0.3, cached: 0.03, cacheWrite: 0.3, output: 1.2 })
 })

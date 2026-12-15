@@ -126,7 +126,11 @@ function feedPiLine(state: PiParseState, line: string): void {
   if (role !== 'assistant') return
 
   const usage = (msg.usage || {}) as Record<string, unknown>
-  const mModel = normalizeModelName(String(msg.model || ''))
+  const rawModel = String(msg.model || '').trim()
+  const rawProvider = String(msg.provider || '').trim()
+  const mModel = normalizeModelName(
+    rawModel && rawProvider && !rawModel.includes('/') ? `${rawProvider}/${rawModel}` : rawModel
+  )
   if (mModel) state.model = mModel
   // pi reports usage.output and usage.reasoning separately (additive-style)
   const reasoning = Math.max(0, Number(usage.reasoning || 0))

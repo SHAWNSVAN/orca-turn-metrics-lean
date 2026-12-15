@@ -35,19 +35,26 @@ export function normalizeCollapsedSections(v: unknown): CollapsibleSectionId[] {
   return ALL_COLLAPSIBLE_SECTIONS.filter((s) => picked.has(s))
 }
 
+const PRESERVED_LOCAL_OR_PRIVATE_SEG_RE = /^(?:group|private|local|ollama|lmstudio|vllm|custom)$/i
+
 export function normalizeModelName(raw?: string | null): string | undefined {
   let m = String(raw || '').trim()
   if (!m || m === '<synthetic>' || m === 'unknown') return undefined
   m = m
     .replace(/\[\d+[km]\]$/i, '')
-    .replace(/:(free|beta|latest)$/i, '')
     .replace(/@[a-z0-9-]+$/i, '')
+  const isFree = /:free$/i.test(m)
+  m = m.replace(/:(free|beta|latest)$/i, '')
+  let preservedPrefix = ''
   if (m.includes('/')) {
     const parts = m.split('/').filter(Boolean)
+    const localSeg = parts.slice(0, -1).find((seg) => PRESERVED_LOCAL_OR_PRIVATE_SEG_RE.test(seg))
+    if (localSeg) preservedPrefix = `${localSeg.toLowerCase()}/`
     m = parts[parts.length - 1] || m
   }
-  m = m.replace(/-\d{4}-\d{2}-\d{2}$/, '').replace(/-20\d{6}$/, '')
-  return m
+  m = m.replace(/-\d{4}-\d{2}-\d{2}$/, '').replace(/-20\d{6}$/, '').trim()
+  if (!m) return undefined
+  return `${preservedPrefix}${m}${isFree ? ':free' : ''}`
 }
 
 export const ALL_STATUS_BAR_SECTIONS: readonly StatusBarSection[] = [

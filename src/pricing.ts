@@ -7,7 +7,7 @@ export type { ModelPricePerM }
  * Checked before stripping provider/router prefixes so e.g. `group/nyro-gpt` or
  * `ollama/qwen2.5` are always honestly treated as unpriced.
  */
-const PRIVATE_OR_LOCAL_PREFIX_RE = /^(?:group|private|local|ollama|lmstudio|vllm|custom)\//i
+const PRIVATE_OR_LOCAL_PREFIX_RE = /(?:^|\/)(?:group|private|local|ollama|lmstudio|vllm|custom)\//i
 
 /**
  * Internal agent component IDs, custom proxy/router aliases, free/promo/stealth aliases,
@@ -25,19 +25,20 @@ export const MODEL_PRICING: Array<{ pattern: RegExp; price: ModelPricePerM }> = 
   // Anthropic Claude (official claude.com / anthropic.com API list prices)
   { pattern: /^claude[-_ ]?opus[-_ ]?5[.-]5[-_ ]?fast\b/i, price: { input: 8, cached: 0.4, cacheWrite: 10, output: 40 } },
   { pattern: /^claude[-_ ]?opus[-_ ]?5[.-]5\b|^claude[-_ ]?5[.-]5[-_ ]?opus\b/i, price: { input: 4, cached: 0.2, cacheWrite: 5, output: 20 } },
-  { pattern: /^claude[-_ ]?opus[-_ ]?5(?:[.-]0)?\b|^claude[-_ ]?5(?:[.-]0)?[-_ ]?opus\b/i, price: { input: 5, cached: 0.5, cacheWrite: 6.25, output: 25 } },
+  { pattern: /^claude[-_ ]?opus[-_ ]?5(?:[.-]0)?(?:$|[-_ ](?:latest|thinking|fast|medium|high|low)\b)|^claude[-_ ]?5(?:[.-]0)?[-_ ]?opus\b/i, price: { input: 5, cached: 0.5, cacheWrite: 6.25, output: 25 } },
+  { pattern: /^claude[-_ ]?fable[-_ ]?5[.-]2\b|^claude[-_ ]?5[.-]2[-_ ]?fable\b/i, price: { input: 8, cached: 0.2, cacheWrite: 10, output: 40 } },
   { pattern: /^claude[-_ ]?sonnet[-_ ]?5[.-]5\b|^claude[-_ ]?5[.-]5[-_ ]?sonnet\b/i, price: { input: 2, cached: 0.1, cacheWrite: 2.5, output: 10 } },
-  { pattern: /^claude[-_ ]?sonnet[-_ ]?5(?:[.-]0)?\b|^claude[-_ ]?5(?:[.-]0)?[-_ ]?sonnet\b/i, price: { input: 2, cached: 0.2, cacheWrite: 2.5, output: 10 } },
+  { pattern: /^claude[-_ ]?sonnet[-_ ]?5(?:[.-]0)?(?:$|[-_ ](?:latest|thinking|fast|medium|high|low)\b)|^claude[-_ ]?5(?:[.-]0)?[-_ ]?sonnet\b/i, price: { input: 2, cached: 0.2, cacheWrite: 2.5, output: 10 } },
   { pattern: /^claude[-_ ]?haiku[-_ ]?5[.-]5\b|^claude[-_ ]?5[.-]5[-_ ]?haiku\b/i, price: { input: 0.1, cached: 0.01, cacheWrite: 0.125, output: 0.5 } },
-  { pattern: /^claude[-_ ]?opus[-_ ]?4[.-](?:5|6)\b|^claude[-_ ]?4[.-](?:5|6)[-_ ]?opus\b/i, price: { input: 5, cached: 0.5, cacheWrite: 6.25, output: 25 } },
-  { pattern: /^claude[-_ ]?opus[-_ ]?4(?:[.-][01])?\b|^claude[-_ ]?4(?:[.-][01])?[-_ ]?opus\b/i, price: { input: 15, cached: 1.5, cacheWrite: 18.75, output: 75 } },
+  { pattern: /^claude[-_ ]?opus[-_ ]?4[.-][5-8]\b|^claude[-_ ]?4[.-][5-8][-_ ]?opus\b/i, price: { input: 5, cached: 0.5, cacheWrite: 6.25, output: 25 } },
+  { pattern: /^claude[-_ ]?opus[-_ ]?4(?:[.-][01])?(?:$|[-_ ](?:latest|thinking|fast|medium|high|low)\b)|^claude[-_ ]?4(?:[.-][01])?[-_ ]?opus\b/i, price: { input: 15, cached: 1.5, cacheWrite: 18.75, output: 75 } },
   {
-    pattern: /^claude[-_ ]?sonnet[-_ ]?4(?:[.-][056])?\b|^claude[-_ ]?4(?:[.-][056])?[-_ ]?sonnet\b|^claude[-_ ]?3[.-][57][-_ ]?sonnet\b/i,
+    pattern: /^claude[-_ ]?sonnet[-_ ]?4(?:[.-][056])?(?:$|[-_ ](?:latest|thinking|fast|medium|high|low)\b)|^claude[-_ ]?4(?:[.-][056])?[-_ ]?sonnet\b|^claude[-_ ]?3[.-][57][-_ ]?sonnet\b/i,
     price: { input: 3, cached: 0.3, cacheWrite: 3.75, output: 15 }
   },
   { pattern: /^claude[-_ ]?haiku[-_ ]?4[.-]5\b|^claude[-_ ]?4[.-]5[-_ ]?haiku\b/i, price: { input: 1, cached: 0.1, cacheWrite: 1.25, output: 5 } },
   {
-    pattern: /^claude[-_ ]?haiku[-_ ]?4\b|^claude[-_ ]?3[.-]5[-_ ]?haiku\b/i,
+    pattern: /^claude[-_ ]?haiku[-_ ]?4(?:[.-]0)?(?:$|[-_ ](?:latest|thinking)\b)|^claude[-_ ]?3[.-]5[-_ ]?haiku\b/i,
     price: { input: 0.8, cached: 0.08, cacheWrite: 1, output: 4 }
   },
 
@@ -46,23 +47,29 @@ export const MODEL_PRICING: Array<{ pattern: RegExp; price: ModelPricePerM }> = 
   { pattern: /^gpt[-_ ]?6(?:[.-]0)?[-_ ]?astra\b/i, price: { input: 10, cached: 1, cacheWrite: 10, output: 50 } },
   { pattern: /^gpt[-_ ]?6(?:[.-][012])?[-_ ]?sol\b/i, price: { input: 2, cached: 0.1, cacheWrite: 2.5, output: 10 } },
   { pattern: /^gpt[-_ ]?6(?:[.-][01])?[-_ ]?terra\b/i, price: { input: 1, cached: 0.05, cacheWrite: 1.25, output: 5 } },
+  { pattern: /^gpt[-_ ]?6(?:[.-]0)?[-_ ]?luna\b/i, price: { input: 0.1, cached: 0.01, cacheWrite: 0.1, output: 0.5 } },
   { pattern: /^gpt[-_ ]?5[.-]6[-_ ]?sol\b/i, price: { input: 5, cached: 0.5, cacheWrite: 5, output: 30 } },
   { pattern: /^gpt[-_ ]?5[.-]6[-_ ]?terra\b/i, price: { input: 2, cached: 0.2, cacheWrite: 2, output: 12 } },
   { pattern: /^gpt[-_ ]?5[.-]6[-_ ]?luna\b/i, price: { input: 0.2, cached: 0.02, cacheWrite: 0.2, output: 1.2 } },
-  { pattern: /^gpt[-_ ]?5[.-]5\b/i, price: { input: 5, cached: 0.5, cacheWrite: 5, output: 30 } },
+  { pattern: /^gpt[-_ ]?5[.-][45][-_ ]?pro\b/i, price: { input: 30, cached: 30, cacheWrite: 30, output: 180 } },
+  { pattern: /^gpt[-_ ]?5[.-]5(?:$|[-_ ](?:codex|chat|latest|high|medium|low)\b)/i, price: { input: 5, cached: 0.5, cacheWrite: 5, output: 30 } },
   { pattern: /^gpt[-_ ]?5[.-]4[-_ ]?nano\b/i, price: { input: 0.2, cached: 0.02, cacheWrite: 0.2, output: 1.25 } },
   { pattern: /^gpt[-_ ]?5[.-]4[-_ ]?mini\b/i, price: { input: 0.75, cached: 0.075, cacheWrite: 0.75, output: 4.5 } },
   { pattern: /^gpt[-_ ]?5[.-]4(?:$|[-_ ](?:codex|chat|latest|high|medium|low)\b)/i, price: { input: 2.5, cached: 0.25, cacheWrite: 2.5, output: 15 } },
-  { pattern: /^gpt[-_ ]?5[.-][23](?:$|[-_ ](?:codex|chat|latest|high|medium|low)\b)/i, price: { input: 1.75, cached: 0.175, cacheWrite: 1.75, output: 14 } },
-  { pattern: /^gpt[-_ ]?5(?:[.-]1)?[-_ ]?nano\b/i, price: { input: 0.05, cached: 0.005, cacheWrite: 0.05, output: 0.4 } },
-  { pattern: /^gpt[-_ ]?5(?:[.-]1)?[-_ ]?mini\b|^o[34][-_ ]?mini\b/i, price: { input: 0.25, cached: 0.025, cacheWrite: 0.25, output: 2 } },
-  { pattern: /^gpt[-_ ]?5(?:[.-]1)?(?:$|[-_ ](?:codex|chat|turbo|pro|latest|high|medium|low)\b)|^codex[-_ ]?mini\b/i, price: { input: 1.25, cached: 0.125, cacheWrite: 1.25, output: 10 } },
+  { pattern: /^gpt[-_ ]?5[.-]2[-_ ]?pro\b/i, price: { input: 21, cached: 21, cacheWrite: 21, output: 168 } },
+  { pattern: /^gpt[-_ ]?5[.-][23](?:$|[-_ ](?:codex|chat|latest|high|medium|low)\b)(?![-_ ]?(?:mini|nano|pro)\b)/i, price: { input: 1.75, cached: 0.175, cacheWrite: 1.75, output: 14 } },
+  { pattern: /^gpt[-_ ]?5[-_ ]?pro\b/i, price: { input: 15, cached: 15, cacheWrite: 15, output: 120 } },
+  { pattern: /^gpt[-_ ]?5(?:[.-]1)?[-_ ]?(?:codex[-_ ]?)?nano\b/i, price: { input: 0.05, cached: 0.005, cacheWrite: 0.05, output: 0.4 } },
+  { pattern: /^gpt[-_ ]?5(?:[.-]1)?[-_ ]?(?:codex[-_ ]?)?mini\b/i, price: { input: 0.25, cached: 0.025, cacheWrite: 0.25, output: 2 } },
+  { pattern: /^gpt[-_ ]?5(?:[.-]1)?(?:$|[-_ ](?:codex|chat|turbo|latest|high|medium|low)\b)(?![-_ ]?(?:mini|nano|pro)\b)|^codex[-_ ]?mini\b/i, price: { input: 1.25, cached: 0.125, cacheWrite: 1.25, output: 10 } },
   { pattern: /^gpt[-_ ]?4\.1[-_ ]?nano\b/i, price: { input: 0.1, cached: 0.025, cacheWrite: 0.1, output: 0.4 } },
   { pattern: /^gpt[-_ ]?4\.1[-_ ]?mini\b/i, price: { input: 0.4, cached: 0.1, cacheWrite: 0.4, output: 1.6 } },
   { pattern: /^gpt[-_ ]?4\.1\b/i, price: { input: 2, cached: 0.5, cacheWrite: 2, output: 8 } },
   { pattern: /^gpt[-_ ]?4o[-_ ]?mini\b/i, price: { input: 0.15, cached: 0.075, cacheWrite: 0.15, output: 0.6 } },
   { pattern: /^(?:chatgpt[-_ ]?)?gpt[-_ ]?4o\b|^chatgpt[-_ ]?4o\b/i, price: { input: 2.5, cached: 1.25, cacheWrite: 2.5, output: 10 } },
-  { pattern: /^o3(?:$|[-_ ](?:pro|high|medium|low)\b)/i, price: { input: 2, cached: 0.5, cacheWrite: 2, output: 8 } },
+  { pattern: /^o4[-_ ]?mini\b/i, price: { input: 1.1, cached: 0.275, cacheWrite: 1.1, output: 4.4 } },
+  { pattern: /^o3[-_ ]?mini\b/i, price: { input: 1.1, cached: 0.55, cacheWrite: 1.1, output: 4.4 } },
+  { pattern: /^o3(?:$|[-_ ](?:high|medium|low)\b)/i, price: { input: 2, cached: 0.5, cacheWrite: 2, output: 8 } },
   { pattern: /^o1(?:$|[-_ ](?:preview|high|medium|low)\b)/i, price: { input: 15, cached: 7.5, cacheWrite: 15, output: 60 } },
 
   // Google Gemini (official ai.google.dev API list prices)
@@ -92,8 +99,9 @@ export const MODEL_PRICING: Array<{ pattern: RegExp; price: ModelPricePerM }> = 
   { pattern: /^(?:qwen(?:2\.5|3|[-_ ]?plus)|qwq)\b/i, price: { input: 0.4, cached: 0.08, cacheWrite: 0.4, output: 1.6 } },
 
   // Zhipu GLM (official Z.ai API list prices)
+  { pattern: /^glm[-_ ]?5[.-]3[-_ ]?flashx\b/i, price: { input: 0.37, cached: 0.075, cacheWrite: 0.37, output: 1.25 } },
   { pattern: /^glm[-_ ]?5[.-]3[-_ ]?flash\b/i, price: { input: 0.15, cached: 0.03, cacheWrite: 0.15, output: 0.5 } },
-  { pattern: /^glm[-_ ]?5[.-]3\b/i, price: { input: 1.4, cached: 0.26, cacheWrite: 1.4, output: 4.4 } },
+  { pattern: /^glm[-_ ]?5[.-]3(?:$|[-_ ](?:plus|pro|latest|thinking)\b)/i, price: { input: 1.4, cached: 0.26, cacheWrite: 1.4, output: 4.4 } },
   { pattern: /^glm[-_ ]?5(?:$|[-_ ](?:plus|pro|latest|thinking)\b)/i, price: { input: 1, cached: 0.2, cacheWrite: 1, output: 3.2 } },
   { pattern: /^glm[-_ ]?4(?:[.-]5)?[-_ ]?(?:air|flash)\b/i, price: { input: 0.2, cached: 0.04, cacheWrite: 0.2, output: 1.1 } },
   { pattern: /^glm[-_ ]?4(?:[.-][567]|[-_ ]?plus)?(?:$|[-_ ](?:plus|pro|latest|thinking)\b)/i, price: { input: 0.6, cached: 0.11, cacheWrite: 0.6, output: 2.2 } },
@@ -103,7 +111,8 @@ export const MODEL_PRICING: Array<{ pattern: RegExp; price: ModelPricePerM }> = 
   { pattern: /^(?:kimi[-_ ]?k2(?:\.5)?|moonshot[-_ ]?v1)\b/i, price: { input: 0.6, cached: 0.15, cacheWrite: 0.6, output: 2.5 } },
 
   // MiniMax (official MiniMax API list prices)
-  { pattern: /^minimax[-_ ]?(?:m[123](?:\.[15])?|text)\b/i, price: { input: 0.3, cached: 0.03, cacheWrite: 0.3, output: 1.2 } },
+  { pattern: /^minimax[-_ ]?m3(?:\.[015])?[-_ ]?flash\b/i, price: { input: 0.15, cached: 0.015, cacheWrite: 0.15, output: 0.6 } },
+  { pattern: /^minimax[-_ ]?(?:m[123](?:\.[15])?|text)(?:$|[-_ ](?:pro|plus|latest|highspeed)\b)/i, price: { input: 0.3, cached: 0.03, cacheWrite: 0.3, output: 1.2 } },
 
   // xAI Grok (official xAI API list prices)
   { pattern: /^grok[-_ ]?4[.-]7\b/i, price: { input: 2, cached: 0.5, cacheWrite: 2, output: 6 } },
