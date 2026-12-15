@@ -31,6 +31,8 @@ export interface RawStep {
   durMs?: number | null
   genMs?: number | null
   live?: boolean
+  /** Optional explicit turn count represented by a collapsed single-day aggregate step. */
+  representedTurns?: number
 }
 
 export function defaultHomeDir(): string {
@@ -1876,7 +1878,14 @@ export function buildSessionMetrics(params: {
 
     for (const [tidx, target] of turnPrimaryKey.entries()) {
       const b = upsertBucket(target.date, target.model)
-      b.turns += 1
+      const grp = byTurn.get(tidx) || []
+      let stepTurns = 1
+      for (const s of grp) {
+        if (typeof s.representedTurns === 'number' && Number.isFinite(s.representedTurns) && s.representedTurns > stepTurns) {
+          stepTurns = Math.round(s.representedTurns)
+        }
+      }
+      b.turns += stepTurns
       const timing = turnTimingByIndex.get(tidx)
       if (timing) {
         if (timing.ttftMs != null && Number.isFinite(timing.ttftMs) && timing.ttftMs >= 0) {
@@ -1887,6 +1896,15 @@ export function buildSessionMetrics(params: {
           b.timedOut = (b.timedOut || 0) + timing.timedOut
           b.timedGenMs = (b.timedGenMs || 0) + timing.timedGenMs
         }
+      }
+    }
+
+    // For a single-bucket synthetic/aggregate session (same local day & model), keep bucket turn count
+    // aligned with Live `effectiveTurnCount` even if fewer synthetic steps were emitted than turns.
+    if (params.hasMeasuredContext === false && bucketMap.size === 1 && effectiveTurnCount > 0) {
+      const onlyBucket = bucketMap.values().next().value as UsageBucket
+      if (onlyBucket.turns < effectiveTurnCount) {
+        onlyBucket.turns = effectiveTurnCount
       }
     }
 

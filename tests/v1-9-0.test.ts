@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { clearClaudeCache, getClaudeCacheStats, parseClaudeFile } from '../src/adapters/claude.ts'
 import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
-import { clearHermesFileCaches, scanHermesDb } from '../src/adapters/hermes.ts'
+import { clearHermesFileCaches, parseHermesFile, scanHermesDb } from '../src/adapters/hermes.ts'
 import {
   HISTORY_PER_SOURCE_SESSION_CAP,
   HISTORY_SCAN_WINDOW_DAYS,
@@ -1068,4 +1068,200 @@ test('v1.9.0 Deliverable 4: manifest version 1.9.0, zero new capabilities, hones
       if (lang === 'en') assert.doesNotMatch(tip, CJK_RE)
     }
   }
+})
+
+test('v1.9.0 Hermes regression #1: cross-day session-only Hermes JSON marks totals unattributed and excludes them from 7d & 30d', async () => {
+  await withTempDir((dir) => {
+    clearHermesFileCaches()
+    const now = new Date(2026, 11, 15, 14, 0, 0).getTime()
+    const day40Ago = now - 40 * DAY_MS
+    const day1Ago = now - 1 * DAY_MS
+
+    // Case A: session-only JSON with messages 40 days apart (and started_at set)
+    const crossJsonA = path.join(dir, 'hermes-cross-day-a.json')
+    fs.writeFileSync(
+      crossJsonA,
+      JSON.stringify({
+        session_id: 'hermes-cross-json-a',
+        title: 'Cross-day Hermes JSON',
+        cwd: 'E:/repos/hermes-app',
+        model: 'claude-sonnet-4-5',
+        started_at: new Date(day40Ago).toISOString(),
+        messages: [
+          { role: 'user', content: 'Turn 1 old', timestamp: new Date(day40Ago).toISOString() },
+          { role: 'assistant', content: 'Reply 1 old', timestamp: new Date(day40Ago + 2000).toISOString() },
+          { role: 'user', content: 'Turn 2 recent', timestamp: new Date(day1Ago).toISOString() },
+          { role: 'assistant', content: 'Reply 2 recent', timestamp: new Date(day1Ago + 2000).toISOString() }
+        ],
+        usage: {
+          input_tokens: 2000,
+          cache_read_tokens: 8000,
+          output_tokens: 1000
+        }
+      }),
+      'utf8'
+    )
+
+    // Case B: session-only JSON WITHOUT started_at (only messages carry timestamps 40 days apart)
+    const crossJsonB = path.join(dir, 'hermes-cross-day-b.json')
+    fs.writeFileSync(
+      crossJsonB,
+      JSON.stringify({
+        session_id: 'hermes-cross-json-b',
+        cwd: 'E:/repos/hermes-app',
+        model: 'gpt-5',
+        messages: [
+          { role: 'user', content: 'Old prompt', timestamp: new Date(day40Ago).toISOString() },
+          { role: 'assistant', content: 'Old answer', timestamp: new Date(day40Ago + 1500).toISOString() },
+          { role: 'user', content: 'New prompt', timestamp: new Date(day1Ago).toISOString() },
+          { role: 'assistant', content: 'New answer', timestamp: new Date(day1Ago + 1500).toISOString() }
+        ],
+        usage: {
+          input_tokens: 3000,
+          cache_read_tokens: 6000,
+          output_tokens: 2000
+        }
+      }),
+      'utf8'
+    )
+
+    const sessA = parseHermesFile(crossJsonA, day1Ago + 2000)!
+    const sessB = parseHermesFile(crossJsonB, day1Ago + 1500)!
+    assert.ok(sessA && sessB)
+    assert.equal(sessA.totals.totalTokens, 11_000)
+    assert.equal(sessA.usageBuckets?.length, 0, 'cross-day session-only JSON must emit no dated buckets')
+    assert.equal(sessA.unattributedUsage?.totalTokens, 11_000)
+    assert.equal(sessB.usageBuckets?.length, 0)
+    assert.equal(sessB.unattributedUsage?.totalTokens, 11_000)
+
+    for (const range of ['7d', '30d'] as const) {
+      const hist = buildUsageHistory([sessA, sessB], range, now)
+      assert.equal(hist.totalTokens, 0, `${range} must not include cross-day session-only Hermes JSON tokens`)
+      assert.equal(hist.turnCount, 0)
+      assert.equal(hist.models.length, 0)
+      assert.equal(hist.projects.length, 0)
+      assert.equal(hist.heatmapDays.reduce((s, d) => s + d.totalTokens, 0), 0)
+      assert.equal(hist.unattributedTokens, 22_000)
+      assert.equal(hist.unattributedSessions, 2)
+    }
+
+    // Verify CSV excludes them from daily/summary totals and lists unattributed row
+    const h = createPanelHarness({ lang: 'en' })
+    const hist7d = buildUsageHistory([sessA], '7d', now)
+    const rows = parseCsvRows(h.ui.buildHistoryCsv(hist7d, { valueDisplayMode: 'api-value', lang: 'en' }))
+    const tokIdx = rows[0].indexOf('total_tokens')
+    const summaryRow = rows.find((r) => r[0] === 'summary')!
+    const unattrRow = rows.find((r) => r[0] === 'unattributed')!
+    assert.equal(Number(summaryRow[tokIdx]), 0)
+    assert.equal(Number(unattrRow[tokIdx]), 11_000)
+  })
+})
+
+test('v1.9.0 Hermes regression #2: single-day multi-turn synthetic SQLite & JSON sessions preserve exact turn counts across Live, History & CSV', async () => {
+  await withTempDir((dir) => {
+    clearHermesFileCaches()
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const now = new Date(2026, 11, 15, 14, 0, 0).getTime()
+    const nowSec = Math.floor(now / 1000)
+    const todayKey = toLocalDateKey(now)
+
+    // 1. SQLite: (a) 4-message session without messages rows (effectiveTurnCount = 2)
+    //            (b) 4-message session with 2 user + 2 unweighted assistant rows on same day (effectiveTurnCount = 2)
+    const dbPath = path.join(dir, 'state.db')
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        model TEXT,
+        cwd TEXT,
+        started_at REAL,
+        ended_at REAL,
+        message_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        timestamp REAL
+      );
+    `)
+    db.prepare(
+      `INSERT INTO sessions (id, title, model, cwd, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('h-sql-4msg', 'SQLite 4-msg session', 'claude-sonnet-4-5', 'E:/repos/h-turn', nowSec - 120, nowSec - 20, 4, 1500, 500, 3000)
+
+    db.prepare(
+      `INSERT INTO sessions (id, title, model, cwd, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('h-sql-2turn-msgs', 'SQLite 2-turn unweighted msgs', 'claude-sonnet-4-5', 'E:/repos/h-turn', nowSec - 180, nowSec - 30, 4, 1000, 400, 2600)
+    const insMsg = db.prepare(`INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)`)
+    insMsg.run('h-sql-2turn-msgs', 'user', 'First question', nowSec - 170)
+    insMsg.run('h-sql-2turn-msgs', 'assistant', 'First reply', nowSec - 160)
+    insMsg.run('h-sql-2turn-msgs', 'user', 'Second question', nowSec - 60)
+    insMsg.run('h-sql-2turn-msgs', 'assistant', 'Second reply', nowSec - 50)
+    db.close()
+
+    const sqlSessions = scanHermesDb(dbPath, 10, 365 * DAY_MS)
+    const sqlNoMsgs = sqlSessions.find((s) => s.sessionId === 'h-sql-4msg')!
+    const sqlWithMsgs = sqlSessions.find((s) => s.sessionId === 'h-sql-2turn-msgs')!
+    assert.ok(sqlNoMsgs && sqlWithMsgs)
+    assert.equal(sqlNoMsgs.turnCount, 2, 'Live turnCount for 4-message SQLite session')
+    assert.equal(sqlNoMsgs.usageBuckets?.length, 1)
+    assert.equal(sqlNoMsgs.usageBuckets![0].turns, 2, 'SQLite bucket turns must match Live turnCount')
+    assert.equal(sqlWithMsgs.turnCount, 2, 'Live turnCount for 2-turn unweighted SQLite session')
+    assert.equal(sqlWithMsgs.usageBuckets?.length, 1)
+    assert.equal(sqlWithMsgs.usageBuckets![0].turns, 2, 'SQLite unweighted bucket turns must match Live turnCount')
+
+    // 2. JSON: single-day 2-turn session-only JSON
+    const jsonPath = path.join(dir, 'hermes-single-day-2turn.json')
+    fs.writeFileSync(
+      jsonPath,
+      JSON.stringify({
+        session_id: 'h-json-2turn',
+        title: 'JSON 2-turn single day',
+        cwd: 'E:/repos/h-turn',
+        model: 'claude-sonnet-4-5',
+        started_at: new Date(now - 120_000).toISOString(),
+        ended_at: new Date(now - 10_000).toISOString(),
+        messages: [
+          { role: 'user', content: 'Turn 1', timestamp: new Date(now - 110_000).toISOString() },
+          { role: 'assistant', content: 'Ans 1', timestamp: new Date(now - 100_000).toISOString() },
+          { role: 'user', content: 'Turn 2', timestamp: new Date(now - 40_000).toISOString() },
+          { role: 'assistant', content: 'Ans 2', timestamp: new Date(now - 30_000).toISOString() }
+        ],
+        usage: { input_tokens: 800, cache_read_tokens: 2000, output_tokens: 200 }
+      }),
+      'utf8'
+    )
+    const jsonSess = parseHermesFile(jsonPath, now - 10_000)!
+    assert.ok(jsonSess)
+    assert.equal(jsonSess.turnCount, 2, 'Live turnCount for 2-turn Hermes JSON')
+    assert.equal(jsonSess.usageBuckets?.length, 1)
+    assert.equal(jsonSess.usageBuckets![0].turns, 2, 'JSON bucket turns must match Live turnCount')
+
+    // Verify History + CSV turn counts match Live for each individual session AND combined (2 + 2 + 2 = 6)
+    const histCombined = buildUsageHistory([sqlNoMsgs, sqlWithMsgs, jsonSess], '7d', now)
+    assert.equal(histCombined.turnCount, 6)
+    assert.equal(histCombined.unattributedTokens, 0)
+    assert.equal(histCombined.heatmapDays.find((d) => d.date === todayKey)?.turns, 6)
+    assert.equal(histCombined.models[0].turnCount, 6)
+    assert.equal(histCombined.projects[0].turnCount, 6)
+
+    const h = createPanelHarness({ lang: 'en' })
+    const rows = parseCsvRows(h.ui.buildHistoryCsv(histCombined, { valueDisplayMode: 'tokens-only' }))
+    const turnsIdx = rows[0].indexOf('turns')
+    const todayRow = rows.find((r) => r[0] === 'daily' && r[1] === todayKey)!
+    const modelRow = rows.find((r) => r[0] === 'model')!
+    const projectRow = rows.find((r) => r[0] === 'project')!
+    const summaryRow = rows.find((r) => r[0] === 'summary')!
+    assert.equal(Number(todayRow[turnsIdx]), 6)
+    assert.equal(Number(modelRow[turnsIdx]), 6)
+    assert.equal(Number(projectRow[turnsIdx]), 6)
+    assert.equal(Number(summaryRow[turnsIdx]), 6)
+  })
 })

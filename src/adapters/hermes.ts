@@ -570,6 +570,7 @@ export function scanHermesDb(
 
       let turnCount = 0
       let prevTriggerTs = startedAt
+      const recordedMsgDates = new Set<string>()
       const msgSteps: RawStep[] = []
       const fallbackTurns: Array<{
         turnIndex: number
@@ -584,6 +585,7 @@ export function scanHermesDb(
       for (const m of msgRows) {
         const role = String(m.role || '').toLowerCase()
         const ts = parseIsoMs(m.timestamp) || parseIsoMs(m.created_at)
+        if (ts > 0) recordedMsgDates.add(toLocalDateKey(ts))
         if (ts > latestUpdated) latestUpdated = ts
 
         if (role === 'user') {
@@ -721,7 +723,10 @@ export function scanHermesDb(
                 output: outs[i],
                 reasoning: reas[i],
                 ttftMs: ft.ttftMs,
-                durMs: ft.durMs
+                durMs: ft.durMs,
+                ...(fallbackTurns.length === 1 && effectiveTurnCount > 1
+                  ? { representedTurns: effectiveTurnCount }
+                  : {})
               })
             }
           } else {
@@ -741,7 +746,8 @@ export function scanHermesDb(
               output: sessUsage.output,
               reasoning: sessUsage.reasoning,
               ttftMs: lastFt.ttftMs,
-              durMs: totalDur
+              durMs: totalDur,
+              representedTurns: Math.max(1, effectiveTurnCount)
             })
           }
         } else {
@@ -756,7 +762,8 @@ export function scanHermesDb(
             output: sessUsage.output,
             reasoning: sessUsage.reasoning,
             ttftMs: null,
-            durMs: null
+            durMs: null,
+            representedTurns: Math.max(1, effectiveTurnCount)
           })
         }
       }
@@ -766,7 +773,7 @@ export function scanHermesDb(
       if (!hasMeasuredContext && steps.length > 0) {
         // Session-level aggregate without per-message token breakdown is only attributable to
         // a real day/model if every recorded timestamp falls on one local date and at most one model.
-        const recordedDates = new Set<string>()
+        const recordedDates = new Set<string>(recordedMsgDates)
         for (const tsVal of [startedAt, endedAt, lastActivityAt, updatedAtRaw]) {
           if (tsVal > 0) recordedDates.add(toLocalDateKey(tsVal))
         }
@@ -850,8 +857,11 @@ interface HermesFileState {
   contextWindowTokens?: number
   contextWindowModel?: string
   turnCount: number
+  minMsgTs: number
   maxMsgTs: number
   prevTriggerTs: number
+  seenDates: Set<string>
+  seenModels: Set<string>
   steps: RawStep[]
 }
 
@@ -860,8 +870,11 @@ function createHermesFileState(filePath: string): HermesFileState {
     sessionId: path.basename(filePath).replace(/\.(jsonl|json)$/i, ''),
     title: '',
     turnCount: 0,
+    minMsgTs: 0,
     maxMsgTs: 0,
     prevTriggerTs: 0,
+    seenDates: new Set<string>(),
+    seenModels: new Set<string>(),
     steps: []
   }
 }
@@ -869,6 +882,8 @@ function createHermesFileState(filePath: string): HermesFileState {
 function cloneHermesFileState(state: HermesFileState): HermesFileState {
   return {
     ...state,
+    seenDates: new Set(state.seenDates),
+    seenModels: new Set(state.seenModels),
     steps: [...state.steps]
   }
 }
@@ -880,7 +895,11 @@ function applyHermesMessage(
 ): void {
   const role = String(msg.role || msg.type || '').toLowerCase()
   const ts = parseIsoMs(msg.timestamp) || parseIsoMs(msg.created_at) || fallbackTs
-  if (ts > state.maxMsgTs) state.maxMsgTs = ts
+  if (ts > 0) {
+    if (state.minMsgTs === 0 || ts < state.minMsgTs) state.minMsgTs = ts
+    if (ts > state.maxMsgTs) state.maxMsgTs = ts
+    state.seenDates.add(toLocalDateKey(ts))
+  }
 
   const msgCwd = extractCwdFromObj(msg)
   if (msgCwd && !state.cwd) state.cwd = msgCwd
@@ -904,6 +923,7 @@ function applyHermesMessage(
 
   const mModel = normalizeModelName(typeof msg.model === 'string' ? msg.model : undefined)
   if (mModel) {
+    state.seenModels.add(mModel.toLowerCase())
     if (state.model && state.model.toLowerCase() !== mModel.toLowerCase()) {
       state.contextWindowTokens = undefined
       state.contextWindowModel = undefined
@@ -1067,10 +1087,13 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
   state.cwd = extractCwdFromObj(doc)
   state.branch = extractBranchFromObj(doc)
   state.model = normalizeModelName(typeof doc.model === 'string' ? doc.model : undefined)
+  if (state.model) state.seenModels.add(state.model.toLowerCase())
   state.contextWindowTokens =
     extractContextWindowFromObj(doc) || extractContextWindowFromObj(parseJsonObj(doc.model_config))
   state.contextWindowModel = state.contextWindowTokens !== undefined ? state.model : undefined
-  state.prevTriggerTs = parseIsoMs(doc.started_at || doc.created_at)
+  const docStartedTs = parseIsoMs(doc.started_at || doc.created_at)
+  state.prevTriggerTs = docStartedTs
+  if (docStartedTs > 0) state.seenDates.add(toLocalDateKey(docStartedTs))
 
   const messages = Array.isArray(doc.messages) ? doc.messages : []
   for (const item of messages) {
@@ -1078,6 +1101,8 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     if (m) applyHermesMessage(state, m)
   }
 
+  const effectiveTurnCount =
+    state.turnCount > 0 ? state.turnCount : Math.max(0, Math.ceil(num(doc.message_count) / 2))
   const hasMeasuredContext = state.steps.length > 0
   const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
   let unattributableSteps = false
@@ -1085,17 +1110,19 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     const docUsage = extractUsageFields(parseJsonObj(doc.usage) || parseJsonObj(doc.token_usage) || doc)
     if (docUsage.hasBreakdown) {
       const docEndedTs = parseIsoMs(doc.ended_at || doc.updated_at)
-      const recordedDates = new Set<string>()
-      for (const tsVal of [state.prevTriggerTs, state.maxMsgTs, docEndedTs]) {
+      const recordedDates = new Set<string>(state.seenDates)
+      for (const tsVal of [docStartedTs, state.minMsgTs, state.maxMsgTs, docEndedTs]) {
         if (tsVal > 0) recordedDates.add(toLocalDateKey(tsVal))
       }
-      if (recordedDates.size !== 1) {
+      if (recordedDates.size !== 1 || state.seenModels.size > 1) {
         unattributableSteps = true
       }
+      const stepStartTs = docStartedTs || state.minMsgTs || state.prevTriggerTs || docEndedTs || 0
+      const stepEndTs = docEndedTs || state.maxMsgTs || state.prevTriggerTs || docStartedTs || 0
       state.steps.push({
-        turnIndex: Math.max(1, state.turnCount),
-        startedAt: state.prevTriggerTs || docEndedTs || 0,
-        endedAt: docEndedTs || state.maxMsgTs || state.prevTriggerTs || 0,
+        turnIndex: Math.max(1, effectiveTurnCount),
+        startedAt: stepStartTs,
+        endedAt: stepEndTs,
         model: state.model,
         input: docUsage.input,
         cached: docUsage.cached,
@@ -1103,7 +1130,8 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
         output: docUsage.output,
         reasoning: docUsage.reasoning,
         ttftMs: null,
-        durMs: null
+        durMs: null,
+        representedTurns: Math.max(1, effectiveTurnCount)
       })
     }
   }
@@ -1129,7 +1157,7 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     unattributableSteps,
     updatedAt: latestUpdated,
     running: Date.now() - latestUpdated < 10_000,
-    turnCount: state.turnCount,
+    turnCount: effectiveTurnCount,
     steps: state.steps
   })
 
