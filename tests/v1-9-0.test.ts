@@ -9,6 +9,7 @@ import vm from 'node:vm'
 import { clearClaudeCache, getClaudeCacheStats, parseClaudeFile } from '../src/adapters/claude.ts'
 import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
 import { clearHermesFileCaches, parseHermesFile, scanHermesDb } from '../src/adapters/hermes.ts'
+import { clearOpenCodeCache, scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import { parsePiFile } from '../src/adapters/pi.ts'
 import {
   HISTORY_PER_SOURCE_SESSION_CAP,
@@ -1538,16 +1539,21 @@ test('v1.9.0 Pricing regression #1: :free and local/private prefixes survive nor
   assert.equal(normalizeModelName('ollama/library/qwen3:latest'), 'ollama/qwen3')
   assert.equal(normalizeModelName('lmstudio/qwen2.5-coder'), 'lmstudio/qwen2.5-coder')
   assert.equal(normalizeModelName('vllm/deepseek-v3'), 'vllm/deepseek-v3')
+  assert.equal(normalizeModelName('Qwen/Qwen3-8B', 'vllm'), 'vllm/Qwen3-8B')
+  assert.equal(normalizeModelName('vllm/Qwen/Qwen3-8B', 'vllm'), 'vllm/Qwen3-8B')
+  assert.equal(normalizeModelName('Qwen/Qwen3-8B', 'lmstudio'), 'lmstudio/Qwen3-8B')
   assert.equal(normalizeModelName('group/nyro-gpt'), 'group/nyro-gpt')
   assert.equal(normalizeModelName('private/claude-sonnet-4-5'), 'private/claude-sonnet-4-5')
   // Paid router prefixes still resolve cleanly to canonical vendor model name
   assert.equal(normalizeModelName('openrouter/openai/gpt-5'), 'gpt-5')
+  assert.equal(normalizeModelName('openai/gpt-5', 'openrouter'), 'gpt-5')
   assert.equal(normalizeModelName('openrouter/anthropic/claude-sonnet-4-5-20250929'), 'claude-sonnet-4-5')
 
   assert.equal(lookupModelPrice(normalizeModelName('openrouter/qwen/qwen3-coder:free')), null)
   assert.equal(lookupModelPrice(normalizeModelName('ollama/qwen3')), null)
   assert.equal(lookupModelPrice(normalizeModelName('lmstudio/qwen2.5-coder')), null)
   assert.equal(lookupModelPrice(normalizeModelName('vllm/deepseek-v3')), null)
+  assert.equal(lookupModelPrice(normalizeModelName('Qwen/Qwen3-8B', 'vllm')), null)
   assert.deepEqual(lookupModelPrice(normalizeModelName('openrouter/openai/gpt-5')), {
     input: 1.25,
     cached: 0.125,
@@ -1581,7 +1587,18 @@ test('v1.9.0 Pricing regression #1: :free and local/private prefixes survive nor
           usage: { input: 15_000, cacheRead: 5_000, output: 5_000 }
         }
       }),
-      JSON.stringify({ type: 'message', timestamp: new Date(now - 10_000).toISOString(), message: { role: 'user', content: 'Run paid router model' } }),
+      JSON.stringify({ type: 'message', timestamp: new Date(now - 10_000).toISOString(), message: { role: 'user', content: 'Run vllm namespaced model' } }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(now - 8_000).toISOString(),
+        message: {
+          role: 'assistant',
+          provider: 'vllm',
+          model: 'Qwen/Qwen3-8B',
+          usage: { input: 10_000, cacheRead: 0, output: 5_000 }
+        }
+      }),
+      JSON.stringify({ type: 'message', timestamp: new Date(now - 6_000).toISOString(), message: { role: 'user', content: 'Run paid router model' } }),
       JSON.stringify({
         type: 'message',
         timestamp: new Date(now - 5_000).toISOString(),
@@ -1595,26 +1612,81 @@ test('v1.9.0 Pricing regression #1: :free and local/private prefixes survive nor
     ].join('\n') + '\n'
     fs.writeFileSync(file, lines, 'utf8')
 
-    const sess = parsePiFile(file, now)!
-    assert.ok(sess)
-    const hist = buildUsageHistory([sess], '7d', now)
-    assert.equal(hist.totalTokens, 100_000)
-    // Only gpt-5 (40,000 / 100,000 = 40%) is priced; free & ollama (60,000) MUST stay unpriced!
+    // Also verify OpenCode SQLite adapter preserves separate local provider='vllm' with namespaced modelID='Qwen/Qwen3-8B'
+    clearOpenCodeCache()
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const ocDbPath = path.join(dir, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY,
+        directory TEXT,
+        title TEXT,
+        model TEXT,
+        time_updated INTEGER,
+        time_busy INTEGER,
+        time_idle INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        data TEXT
+      );
+    `)
+    ocDb
+      .prepare(`INSERT INTO session (id, directory, title, model, time_updated, time_busy, time_idle) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run('oc-vllm-1', 'E:/repos/local-check', 'vLLM local run', null, now, 0, now)
+    ocDb
+      .prepare(`INSERT INTO message (id, session_id, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run('m-u1', 'oc-vllm-1', 'user', now - 12_000, now - 12_000, JSON.stringify({ role: 'user', content: 'Hello vllm' }))
+    ocDb
+      .prepare(`INSERT INTO message (id, session_id, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(
+        'm-a1',
+        'oc-vllm-1',
+        'assistant',
+        now - 11_000,
+        now - 10_000,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'vllm',
+          modelID: 'Qwen/Qwen3-8B',
+          tokens: { input: 8_000, output: 2_000, cache: { read: 0, write: 0 } }
+        })
+      )
+    ocDb.close()
+
+    const piSess = parsePiFile(file, now)!
+    const ocSessions = scanOpenCodeSessions(dir, ocDbPath, 10, 365 * DAY_MS)
+    assert.ok(piSess && ocSessions.length === 1)
+    assert.equal(ocSessions[0].model, 'vllm/Qwen3-8B')
+
+    const hist = buildUsageHistory([piSess, ocSessions[0]], '7d', now)
+    assert.equal(hist.totalTokens, 125_000)
+    // Only gpt-5 (40,000 / 125,000 = 32%) is priced; free, ollama, and vllm/Qwen3-8B (85,000) MUST stay unpriced!
     assert.equal(hist.pricingCoverage.pricedTokens, 40_000)
-    assert.equal(hist.pricingCoverage.unpricedTokens, 60_000)
-    assert.equal(hist.pricingCoverage.unpricedModelCount, 2)
-    assert.equal(hist.pricingCoverage.coveragePct, 40)
+    assert.equal(hist.pricingCoverage.unpricedTokens, 85_000)
+    assert.equal(hist.pricingCoverage.unpricedModelCount, 3)
+    assert.equal(hist.pricingCoverage.coveragePct, 32)
 
     const freeModel = hist.models.find((m) => m.model === 'qwen3-coder:free')!
     const ollamaModel = hist.models.find((m) => m.model === 'ollama/qwen3')!
+    const vllmModel = hist.models.find((m) => m.model === 'vllm/Qwen3-8B')!
     const paidModel = hist.models.find((m) => m.model === 'gpt-5')!
-    assert.ok(freeModel && ollamaModel && paidModel)
+    assert.ok(freeModel && ollamaModel && vllmModel && paidModel)
     assert.equal(freeModel.hasPublicRate, false)
     assert.equal(freeModel.officialRate, null)
     assert.equal(freeModel.estimatedCostUsd, null)
     assert.equal(ollamaModel.hasPublicRate, false)
     assert.equal(ollamaModel.officialRate, null)
     assert.equal(ollamaModel.estimatedCostUsd, null)
+    assert.equal(vllmModel.hasPublicRate, false)
+    assert.equal(vllmModel.officialRate, null)
+    assert.equal(vllmModel.estimatedCostUsd, null)
+    assert.equal(vllmModel.totalTokens, 25_000)
     assert.equal(paidModel.hasPublicRate, true)
     assert.ok(paidModel.estimatedCostUsd != null && paidModel.estimatedCostUsd > 0)
 
@@ -1626,6 +1698,7 @@ test('v1.9.0 Pricing regression #1: :free and local/private prefixes survive nor
     const statusIdx = modRows[0].indexOf('pricing_status')
     const csvFree = modRows.find((r) => r[nameIdx] === 'qwen3-coder:free')!
     const csvOllama = modRows.find((r) => r[nameIdx] === 'ollama/qwen3')!
+    const csvVllm = modRows.find((r) => r[nameIdx] === 'vllm/Qwen3-8B')!
     const csvPaid = modRows.find((r) => r[nameIdx] === 'gpt-5')!
     assert.equal(csvFree[statusIdx], 'unpriced')
     assert.equal(csvFree[usdIdx], '')
@@ -1633,6 +1706,9 @@ test('v1.9.0 Pricing regression #1: :free and local/private prefixes survive nor
     assert.equal(csvOllama[statusIdx], 'unpriced')
     assert.equal(csvOllama[usdIdx], '')
     assert.equal(csvOllama[inRateIdx], '')
+    assert.equal(csvVllm[statusIdx], 'unpriced')
+    assert.equal(csvVllm[usdIdx], '')
+    assert.equal(csvVllm[inRateIdx], '')
     assert.equal(csvPaid[statusIdx], 'priced')
     assert.equal(csvPaid[inRateIdx], '1.25')
   })
@@ -1652,7 +1728,7 @@ test('v1.9.0 Pricing regression #2: no rule shadowing across Claude Opus 4.7/4.8
   assert.deepEqual(lookupModelPrice('gpt-5.2-pro'), { input: 21, cached: 21, cacheWrite: 21, output: 168 })
   assert.deepEqual(lookupModelPrice('gpt-5-pro'), { input: 15, cached: 15, cacheWrite: 15, output: 120 })
   assert.deepEqual(lookupModelPrice('gpt-5.5'), { input: 5, cached: 0.5, cacheWrite: 5, output: 30 })
-  assert.deepEqual(lookupModelPrice('gpt-6-luna'), { input: 0.1, cached: 0.01, cacheWrite: 0.1, output: 0.5 })
+  assert.deepEqual(lookupModelPrice('gpt-6-luna'), { input: 0.1, cached: 0.01, cacheWrite: 0.125, output: 0.5 })
 
   // o4-mini, o3-mini, and gpt-5.1-codex-mini (not shadowed by gpt-5.1 or gpt-5-mini)
   assert.deepEqual(lookupModelPrice('o4-mini'), { input: 1.1, cached: 0.275, cacheWrite: 1.1, output: 4.4 })

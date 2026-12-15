@@ -37,9 +37,22 @@ export function normalizeCollapsedSections(v: unknown): CollapsibleSectionId[] {
 
 const PRESERVED_LOCAL_OR_PRIVATE_SEG_RE = /^(?:group|private|local|ollama|lmstudio|vllm|custom)$/i
 
-export function normalizeModelName(raw?: string | null): string | undefined {
+export function normalizeModelName(raw?: string | null, provider?: string | null): string | undefined {
   let m = String(raw || '').trim()
   if (!m || m === '<synthetic>' || m === 'unknown') return undefined
+  const prov = String(provider || '').trim()
+  if (prov) {
+    const provLead = prov.split('/').filter(Boolean)[0] || prov
+    const modelLead = m.split('/').filter(Boolean)[0] || ''
+    if (
+      PRESERVED_LOCAL_OR_PRIVATE_SEG_RE.test(provLead) &&
+      !PRESERVED_LOCAL_OR_PRIVATE_SEG_RE.test(modelLead)
+    ) {
+      m = `${provLead}/${m}`
+    } else if (!m.includes('/')) {
+      m = `${prov}/${m}`
+    }
+  }
   m = m
     .replace(/\[\d+[km]\]$/i, '')
     .replace(/@[a-z0-9-]+$/i, '')

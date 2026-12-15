@@ -236,11 +236,7 @@ export function scanOpenCodeSessions(
 
         const rawModelId = String(d.modelID || d.model?.modelID || d.model?.id || '').trim()
         const rawProviderId = String(d.providerID || d.model?.providerID || '').trim()
-        const combinedModel =
-          rawModelId && rawProviderId && !rawModelId.includes('/')
-            ? `${rawProviderId}/${rawModelId}`
-            : rawModelId
-        const m = normalizeModelName(combinedModel)
+        const m = normalizeModelName(rawModelId, rawProviderId)
         if (m) {
           if (model && model.toLowerCase() !== m.toLowerCase()) {
             // Clear prior model's window limit on switch unless this message reports a fresh limit.
