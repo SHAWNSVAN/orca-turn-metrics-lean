@@ -948,7 +948,7 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
 
     // 3b. Running state in ZH & EN + Auto 10m Antigravity/Gemini header pill + provider tooltip
     const runningHealth = computeCacheHealth(
-      { ...sess, source: 'antigravity', model: 'gemini-4-neon-high', running: true },
+      { ...sess, source: 'antigravity', model: 'gemini-2.5-pro', running: true },
       { nowMs: t0 + 5_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
     )
     ui.renderCacheHealth(runningHealth)

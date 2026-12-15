@@ -89,17 +89,43 @@
       subProjects: '项目',
       subModels: '模型',
       historyLoading: '统计中…',
-      rangeAll: '全部',
+      rangeAll: '近 365 天',
       range90d: '90天',
       range30d: '30天',
       range7d: '7天',
+      valueModeCtrlAria: '金额显示模式',
+      valueModeApi: 'API 估值',
+      valueModeTokens: '仅看 Token',
+      valueModeApiTitle: '同时展示实测 Token 与按公开费率估算的 API 价值',
+      valueModeTokensTitle: '仅看实测 Token（隐藏费用估值，适合订阅或额度用户）',
+      exportCsvBtn: '导出 CSV',
+      exportCsvTitle: '选择要导出的同口径 CSV 内容（全部 / 概览 / 每日 / 项目 / 模型）',
+      exportCsvMenuAria: '选择导出 CSV 范围',
+      csvScopeAll: '全部汇总',
+      csvScopeAllDesc: '概览 + 每日 + 项目 + 模型',
+      csvScopeOverview: '概览汇总',
+      csvScopeOverviewDesc: '核心 KPI、缓存与定价覆盖',
+      csvScopeDaily: '每日明细',
+      csvScopeDailyDesc: '与热力图逐日 100% 对齐',
+      csvScopeProjects: '项目分布',
+      csvScopeProjectsDesc: '按项目汇总 Token 与估值',
+      csvScopeModels: '模型分布',
+      csvScopeModelsDesc: '含原始官方 API 单价与状态',
+      exportCsvSaved: '已导出 CSV',
+      exportCsvFailed: '导出 CSV 失败',
+      exportCsvNoData: '暂无可导出数据',
+      noPublicRates: '无官方 API 单价',
+      unpricedModel: '无官方 API 单价',
+      unpricedModelCard: '— 无官方 API 单价',
+      noPublicRatesTitle: '所选范围内模型暂无官方公开 API 单价（如内部组件 ID、自定义代理别名、免费预览或本地模型），显示为 — 而非 $0.00。',
+      fullPricingCoverageTitle: '所选范围内全部用量均已匹配官方公开 API 刊例价（按原始官方单价估算，非账单实付）。',
       kpiSessions: '会话',
       kpiTurns: '消息',
       kpiTotalTokens: '总 Token',
       kpiActiveDays: '活跃天数',
       kpiCurrentStreak: '当前连续',
       kpiLongestStreak: '最长连续',
-      kpiCost: '估算费用',
+      kpiCost: 'API 估值',
       kpiCacheSaved: '缓存命中节省',
       kpiOutput: '输出 Token',
       kpiCachePct: '缓存',
@@ -119,7 +145,7 @@
       cardTotal: '总计',
       cardOutput: '输出',
       cardCache: '缓存',
-      cardCost: '费用',
+      cardCost: '估值',
       cardTopModel: '主力',
       scopeSession: '会话累计',
       scopeTurn: '最近回合',
@@ -234,17 +260,43 @@
       subProjects: 'Projects',
       subModels: 'Models',
       historyLoading: 'Loading…',
-      rangeAll: 'All',
+      rangeAll: '365d',
       range90d: '90d',
       range30d: '30d',
       range7d: '7d',
+      valueModeCtrlAria: 'Value display mode',
+      valueModeApi: 'Est. API Value',
+      valueModeTokens: 'Tokens Only',
+      valueModeApiTitle: 'Show measured tokens alongside estimated public API value',
+      valueModeTokensTitle: 'Show measured tokens only (hide estimated API cost)',
+      exportCsvBtn: 'Export CSV',
+      exportCsvTitle: 'Choose reconciled CSV export (All / Overview / Daily / Projects / Models)',
+      exportCsvMenuAria: 'Choose CSV export scope',
+      csvScopeAll: 'All Sections',
+      csvScopeAllDesc: 'Overview, daily, projects & models',
+      csvScopeOverview: 'Overview',
+      csvScopeOverviewDesc: 'KPI totals, cache & pricing coverage',
+      csvScopeDaily: 'Daily Breakdown',
+      csvScopeDailyDesc: 'Per-day rows matching heatmap',
+      csvScopeProjects: 'Projects',
+      csvScopeProjectsDesc: 'Per-project tokens & est. value',
+      csvScopeModels: 'Models',
+      csvScopeModelsDesc: 'With official API unit rates & status',
+      exportCsvSaved: 'Exported CSV',
+      exportCsvFailed: 'CSV export failed',
+      exportCsvNoData: 'No data to export',
+      noPublicRates: 'No official API rate',
+      unpricedModel: 'No official API rate',
+      unpricedModelCard: '— No official API rate',
+      noPublicRatesTitle: 'No published official vendor API rates exist for the models in this range (e.g. internal component IDs, private proxy aliases, free preview aliases, or local models). Shown as — instead of $0.00.',
+      fullPricingCoverageTitle: '100% of tokens in this range matched official vendor API list prices (estimate only, not billed spend).',
       kpiSessions: 'Sessions',
       kpiTurns: 'Turns',
       kpiTotalTokens: 'Total Tokens',
       kpiActiveDays: 'Active Days',
       kpiCurrentStreak: 'Current Streak',
       kpiLongestStreak: 'Longest Streak',
-      kpiCost: 'Est. Cost',
+      kpiCost: 'Est. API Value',
       kpiCacheSaved: 'Cache Saved',
       kpiOutput: 'Output Tokens',
       kpiCachePct: 'Cache Hit',
@@ -264,7 +316,7 @@
       cardTotal: 'Total',
       cardOutput: 'Output',
       cardCache: 'Cache',
-      cardCost: 'Cost',
+      cardCost: 'Est. Value',
       cardTopModel: 'Top',
       scopeSession: 'Session',
       scopeTurn: 'Last Turn',
@@ -390,8 +442,84 @@
           ? '近 30 天'
           : range === '90d'
             ? '近 90 天'
-            : '最近'
+            : '近 365 天'
     return `${rangeLabel}共使用 ${tokensStr} Token，活跃 ${d} 天。`
+  }
+
+  function formatHistoryScopeNote(days, cap, lang) {
+    const d = Math.max(1, Math.round(Number(days) || 365))
+    const c = Math.max(1, Math.round(Number(cap) || 400))
+    if (lang === 'en') {
+      return `Scope: last ${d} days, up to ${c} recent sessions per Agent source.`
+    }
+    return `统计口径：近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
+  }
+
+  function formatUnattributedNotice(tokensStr, sessions, lang) {
+    const s = Math.max(1, Math.round(Number(sessions) || 1))
+    if (lang === 'en') {
+      return `Excluded ${tokensStr} unattributed tokens (${s} ${plural(s, 'session', 'sessions')} missing turn dates or session-only totals).`
+    }
+    return `另有 ${tokensStr} Token 无法按日期归属，已单独排除（来自 ${s} 个缺少回合时间或仅含汇总值的会话）。`
+  }
+
+  function formatPricingCoverageSub(coveragePct, unpricedModelCount, lang) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    if (lang === 'en') {
+      return `${pct}% priced · ${cnt} unpriced ${plural(cnt, 'model', 'models')}`
+    }
+    return `覆盖 ${pct}% 用量 · ${cnt} 个模型无官方单价`
+  }
+
+  function formatPricingCoverageTitle(coveragePct, pricedStr, totalStr, unpricedModelCount, lang) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    if (lang === 'en') {
+      return `Estimated using official vendor API list prices for ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no published official API rate (e.g. internal component IDs, private proxy aliases, free preview aliases, or local models).`
+    }
+    return `按原始官方 API 单价估算，覆盖 ${pct}% 用量（${pricedStr} / ${totalStr} tokens），另有 ${cnt} 个模型暂无官方 API 单价（如内部组件 ID、自定义代理别名、免费预览或本地模型）。`
+  }
+
+  function formatUnitUsd(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '0'
+    return Number(n.toFixed(4)).toString()
+  }
+
+  function formatOfficialModelRateShort(rate, lang) {
+    if (!rate || typeof rate.input !== 'number' || typeof rate.output !== 'number') return ''
+    const inp = formatUnitUsd(rate.input)
+    const cached = formatUnitUsd(rate.cached)
+    const out = formatUnitUsd(rate.output)
+    if (lang === 'en') {
+      return `API $${inp}/$${cached}/$${out} per 1M`
+    }
+    return `官方单价 $${inp}/$${cached}/$${out} /1M`
+  }
+
+  function formatOfficialModelRateTitle(rate, lang) {
+    if (!rate || typeof rate.input !== 'number' || typeof rate.output !== 'number') return ''
+    const inp = formatUnitUsd(rate.input)
+    const cached = formatUnitUsd(rate.cached)
+    const write = formatUnitUsd(rate.cacheWrite)
+    const out = formatUnitUsd(rate.output)
+    const hasDistinctWrite =
+      typeof rate.cacheWrite === 'number' &&
+      Number.isFinite(rate.cacheWrite) &&
+      Math.abs(rate.cacheWrite - rate.input) > 1e-9
+    if (lang === 'en') {
+      return hasDistinctWrite
+        ? `Official API rate (per 1M tokens): $${inp} in · $${cached} cache read · $${write} cache write · $${out} out`
+        : `Official API rate (per 1M tokens): $${inp} in · $${cached} cache read · $${out} out`
+    }
+    return hasDistinctWrite
+      ? `原始官方 API 单价（每百万 Token）：输入 $${inp} · 缓存读 $${cached} · 缓存写 $${write} · 输出 $${out}`
+      : `原始官方 API 单价（每百万 Token）：输入 $${inp} · 缓存读 $${cached} · 输出 $${out}`
+  }
+
+  function formatProjectPartialCoverage(coveragePct, lang) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    return lang === 'en' ? `(${pct}% priced)` : `（覆盖 ${pct}%）`
   }
 
   function formatHeatmapDayTip(day, tokensStr, lang) {
@@ -714,6 +842,13 @@
     formatSessionsTurns,
     formatStreakDays,
     formatHeatmapSummary,
+    formatHistoryScopeNote,
+    formatUnattributedNotice,
+    formatPricingCoverageSub,
+    formatPricingCoverageTitle,
+    formatOfficialModelRateShort,
+    formatOfficialModelRateTitle,
+    formatProjectPartialCoverage,
     formatHeatmapDayTip,
     formatHeatmapDayTitle,
     formatOtherBucket,
