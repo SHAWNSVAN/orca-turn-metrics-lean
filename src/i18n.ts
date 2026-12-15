@@ -103,11 +103,12 @@ function clampTooltipSegment(raw: string, maxLen: number): string {
 
 function formatTooltipCacheFreshness(
   cacheHealth: CacheHealthInfo | null | undefined,
-  lang: ResolvedLanguage
+  lang: ResolvedLanguage,
+  hideCostEstimates = false
 ): string {
   if (!cacheHealth || !cacheHealth.enabled || cacheHealth.status === 'disabled') return ''
   const tok = fmtTokens(cacheHealth.coldResendTokens)
-  const cost = formatUsdCompact(cacheHealth.coldCostUsd)
+  const cost = hideCostEstimates ? null : formatUsdCompact(cacheHealth.coldCostUsd)
   const costPart = cost ? ` ~${cost}` : ''
 
   if (lang === 'en') {
@@ -152,10 +153,11 @@ export function buildStatusBarTooltip(
   clickOpenMode: ClickOpenMode,
   focusedName?: string,
   lang: ResolvedLanguage = 'zh',
-  cacheHealth?: CacheHealthInfo | null
+  cacheHealth?: CacheHealthInfo | null,
+  hideCostEstimates = false
 ): string {
   const safeFocused = focusedName ? clampTooltipSegment(focusedName, 80) : undefined
-  const freshness = session ? formatTooltipCacheFreshness(cacheHealth, lang) : ''
+  const freshness = session ? formatTooltipCacheFreshness(cacheHealth, lang, hideCostEstimates) : ''
   const isNonSessionScope = scope !== 'session'
 
   if (lang === 'en') {

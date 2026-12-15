@@ -1,8 +1,10 @@
 import { isPathInside, normFsPath } from './adapters/common.ts'
 import { normalizeNativeIdVariants, workspaceLookupKeys } from './orca-domain.ts'
-import { estimateCostUsd } from './pricing.ts'
+import { computePricingCoverage, estimateCostUsd, hasPublicModelRate } from './pricing.ts'
 import {
   calcCachePct,
+  normalizeModelName,
+  toLocalDateKey,
   type AgentSource,
   type AgentUsageSummary,
   type DailyHeatmapCell,
@@ -10,6 +12,7 @@ import {
   type ModelUsageSummary,
   type ProjectUsageSummary,
   type SessionMetrics,
+  type UsageBucket,
   type UsageHistoryPayload
 } from './protocol.ts'
 
@@ -205,21 +208,25 @@ export function resolveSessionProject(
 }
 
 const DAY_MS = 86_400_000
-const HEATMAP_DAYS = 365
+export const HISTORY_SCAN_WINDOW_DAYS = 365
+export const HISTORY_PER_SOURCE_SESSION_CAP = 400
+const HEATMAP_DAYS = HISTORY_SCAN_WINDOW_DAYS
+const UNKNOWN_MODEL_KEY = '未知模型'
 
 export { estimateCostUsd } from './pricing.ts'
+export { toLocalDateKey } from './protocol.ts'
 
 export function normalizeHistoryRange(v: unknown): HistoryRange {
-  if (v === '7d' || v === '30d' || v === '90d' || v === 'all') return v
-  return 'all'
+  if (v === '7d' || v === '30d' || v === '90d' || v === '365d') return v
+  if (v === 'all') return '365d'
+  return '365d'
 }
 
-export function rangeCutoffMs(range: HistoryRange, nowMs = Date.now()): number {
-  const startOfToday = startOfLocalDayMs(nowMs)
-  if (range === '7d') return startOfToday - 6 * DAY_MS
-  if (range === '30d') return startOfToday - 29 * DAY_MS
-  if (range === '90d') return startOfToday - 89 * DAY_MS
-  return startOfToday - (HEATMAP_DAYS - 1) * DAY_MS
+export function rangeDaysCount(range: HistoryRange): number {
+  if (range === '7d') return 7
+  if (range === '30d') return 30
+  if (range === '90d') return 90
+  return HISTORY_SCAN_WINDOW_DAYS
 }
 
 export function startOfLocalDayMs(ts: number): number {
@@ -227,12 +234,14 @@ export function startOfLocalDayMs(ts: number): number {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
 }
 
-export function toLocalDateKey(ts: number): string {
+function shiftLocalDayMs(ts: number, deltaDays: number): number {
   const d = new Date(ts)
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + deltaDays).getTime()
+}
+
+export function rangeCutoffMs(range: HistoryRange | 'all', nowMs = Date.now()): number {
+  const norm = normalizeHistoryRange(range)
+  return shiftLocalDayMs(nowMs, -(rangeDaysCount(norm) - 1))
 }
 
 function computeStreaks(
@@ -241,20 +250,15 @@ function computeStreaks(
 ): { currentStreakDays: number; longestStreakDays: number } {
   if (!activeDateKeys.size) return { currentStreakDays: 0, longestStreakDays: 0 }
 
-  const todayStart = startOfLocalDayMs(nowMs)
-  const todayKey = toLocalDateKey(todayStart)
-  const yesterdayKey = toLocalDateKey(todayStart - DAY_MS)
+  const todayKey = toLocalDateKey(nowMs)
+  const yesterdayKey = toLocalDateKey(shiftLocalDayMs(nowMs, -1))
 
   let currentStreakDays = 0
-  let cursor = activeDateKeys.has(todayKey)
-    ? todayStart
-    : activeDateKeys.has(yesterdayKey)
-      ? todayStart - DAY_MS
-      : 0
+  let offset = activeDateKeys.has(todayKey) ? 0 : activeDateKeys.has(yesterdayKey) ? -1 : null
 
-  while (cursor > 0 && activeDateKeys.has(toLocalDateKey(cursor))) {
+  while (offset !== null && activeDateKeys.has(toLocalDateKey(shiftLocalDayMs(nowMs, offset)))) {
     currentStreakDays += 1
-    cursor -= DAY_MS
+    offset -= 1
   }
 
   const sortedDates = [...activeDateKeys].sort()
@@ -285,14 +289,123 @@ function computeHeatmapLevel(tokens: number, maxTokens: number, p25: number, p50
   return 1
 }
 
+function extractSessionBucketsAndResidual(session: SessionMetrics): {
+  buckets: UsageBucket[]
+  unattributedTokens: number
+} {
+  // Authoritative path: pre-truncation per-date/per-model buckets built by buildSessionMetrics.
+  if (Array.isArray(session.usageBuckets)) {
+    const unattributedTokens = Math.max(0, Number(session.unattributedUsage?.totalTokens || 0))
+    return { buckets: session.usageBuckets, unattributedTokens }
+  }
+
+  // Fallback for manually-constructed/legacy SessionMetrics without usageBuckets:
+  // attribute dated turns to their own date & model; never dump dateless turns or residuals onto updatedAt.
+  if (Array.isArray(session.turns) && session.turns.length > 0) {
+    const map = new Map<string, UsageBucket>()
+    let sumTurnTokens = 0
+    let unattributedTokens = Math.max(0, Number(session.unattributedUsage?.totalTokens || 0))
+
+    for (const t of session.turns) {
+      const tIn = Math.max(0, t.input || 0)
+      const tCached = Math.max(0, t.cached || 0)
+      const tWrite = Math.max(0, t.cacheWrite || 0)
+      const tOut = Math.max(0, t.output || 0)
+      const tReas = Math.max(0, t.reasoning || 0)
+      const tTok = tIn + tCached + tWrite + tOut
+      sumTurnTokens += tTok
+
+      const ts = t.endedAt > 0 ? t.endedAt : t.startedAt > 0 ? t.startedAt : 0
+      if (ts <= 0) {
+        unattributedTokens += tTok
+        continue
+      }
+
+      const date = toLocalDateKey(ts)
+      const model = normalizeModelName(t.model || session.model)
+      const key = `${date}\0${model || ''}`
+      let b = map.get(key)
+      if (!b) {
+        b = {
+          date,
+          ...(model ? { model } : {}),
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: 0,
+          reasoning: 0,
+          totalTokens: 0,
+          turns: 0,
+          calls: 0
+        }
+        map.set(key, b)
+      }
+      b.input += tIn
+      b.cached += tCached
+      b.cacheWrite += tWrite
+      b.output += tOut
+      b.reasoning += tReas
+      b.totalTokens += tTok
+      b.turns += 1
+      b.calls += 1
+      if (t.ttftMs != null && Number.isFinite(t.ttftMs) && t.ttftMs >= 0) {
+        b.ttftSumMs = (b.ttftSumMs || 0) + t.ttftMs
+        b.ttftCount = (b.ttftCount || 0) + 1
+      }
+      if (t.tps != null && Number.isFinite(t.tps) && t.tps > 0 && t.genMs != null && t.genMs > 0) {
+        b.timedOut = (b.timedOut || 0) + t.tps * (t.genMs / 1000)
+        b.timedGenMs = (b.timedGenMs || 0) + t.genMs
+      }
+    }
+
+    const residual = Math.max(0, (session.totals?.totalTokens || 0) - sumTurnTokens)
+    unattributedTokens += residual
+    return { buckets: [...map.values()], unattributedTokens }
+  }
+
+  // Legacy fixture with turns: [] and no usageBuckets
+  const tot = session.totals
+  const totalTok = Math.max(0, tot?.totalTokens || 0)
+  if (session.hasMeasuredContext === false || !(session.updatedAt > 0)) {
+    return {
+      buckets: [],
+      unattributedTokens: Math.max(totalTok, Number(session.unattributedUsage?.totalTokens || 0))
+    }
+  }
+  if (totalTok <= 0 && (session.turnCount || 0) <= 0) {
+    return { buckets: [], unattributedTokens: 0 }
+  }
+  const model = normalizeModelName(session.model || session.latestTurn?.model)
+  return {
+    buckets: [
+      {
+        date: toLocalDateKey(session.updatedAt),
+        ...(model ? { model } : {}),
+        input: Math.max(0, tot.input || 0),
+        cached: Math.max(0, tot.cached || 0),
+        cacheWrite: Math.max(0, tot.cacheWrite || 0),
+        output: Math.max(0, tot.output || 0),
+        reasoning: Math.max(0, tot.reasoning || 0),
+        totalTokens: totalTok,
+        turns: Math.max(0, session.turnCount || 0),
+        calls: Math.max(1, session.turnCount || 1)
+      }
+    ],
+    unattributedTokens: Math.max(0, Number(session.unattributedUsage?.totalTokens || 0))
+  }
+}
+
 export function buildUsageHistory(
   sessions: SessionMetrics[],
-  range: HistoryRange = 'all',
+  rangeInput: HistoryRange | 'all' = '365d',
   nowMs = Date.now(),
-  projectCatalog?: ProjectCatalog
+  projectCatalog?: ProjectCatalog,
+  options?: { scanWindowDays?: number; perSourceSessionCap?: number }
 ): UsageHistoryPayload {
-  const cutoff = rangeCutoffMs(range, nowMs)
-  const heatmapCutoff = rangeCutoffMs('all', nowMs)
+  const range = normalizeHistoryRange(rangeInput)
+  const cutoffDateKey = toLocalDateKey(rangeCutoffMs(range, nowMs))
+  const heatmapCutoffMs = rangeCutoffMs('365d', nowMs)
+  const todayDateKey = toLocalDateKey(nowMs)
   const resolveProject = createProjectResolver(projectCatalog)
 
   // Deduplicate sessions by key, keeping the freshest copy
@@ -305,45 +418,22 @@ export function buildUsageHistory(
   }
   const uniqueSessions = [...uniqueMap.values()]
 
-  const dayMap = new Map<
-    string,
-    { totalTokens: number; cachedTokens: number; sessionKeys: Set<string>; turns: number }
-  >()
-  const heatmapDayMap = new Map<
-    string,
-    { totalTokens: number; cachedTokens: number; sessionKeys: Set<string>; turns: number }
-  >()
-
-  const addDayBucket = (
-    target: Map<string, { totalTokens: number; cachedTokens: number; sessionKeys: Set<string>; turns: number }>,
-    ts: number,
-    sessionKey: string,
-    tokens: number,
-    cached: number,
+  interface DayAcc {
+    input: number
+    cached: number
+    cacheWrite: number
+    output: number
+    reasoning: number
+    totalTokens: number
+    sessionKeys: Set<string>
     turns: number
-  ) => {
-    if (!ts || ts <= 0) return
-    const key = toLocalDateKey(ts)
-    let bucket = target.get(key)
-    if (!bucket) {
-      bucket = { totalTokens: 0, cachedTokens: 0, sessionKeys: new Set(), turns: 0 }
-      target.set(key, bucket)
-    }
-    bucket.totalTokens += Math.max(0, tokens)
-    bucket.cachedTokens += Math.max(0, cached)
-    bucket.sessionKeys.add(sessionKey)
-    bucket.turns += Math.max(0, turns)
+    modelTokens: Map<string, number>
+    costUsd: number
+    pricedTokens: number
+    unpricedTokens: number
+    unpricedModels: Set<string>
   }
-
-  let sessionCount = 0
-  let turnCount = 0
-  let inputTokens = 0
-  let cachedTokens = 0
-  let cacheWriteTokens = 0
-  let outputTokens = 0
-  let reasoningTokens = 0
-  let totalCostUsd = 0
-  let hasAnyPricedCost = false
+  const dayMap = new Map<string, DayAcc>()
 
   interface ModelAcc {
     model: string
@@ -364,7 +454,7 @@ export function buildUsageHistory(
 
   interface AgentAcc {
     source: AgentSource
-    sessionCount: number
+    sessionKeys: Set<string>
     turnCount: number
     input: number
     cached: number
@@ -391,172 +481,213 @@ export function buildUsageHistory(
     timedOut: number
     timedGenMs: number
     costUsd: number
-    hasCost: boolean
+    pricedTokens: number
+    unpricedTokens: number
+    unpricedModels: Set<string>
   }
   const projectAccMap = new Map<string, ProjectAcc>()
 
+  const activeSessionKeys = new Set<string>()
+  let turnCount = 0
+  let inputTokens = 0
+  let cachedTokens = 0
+  let cacheWriteTokens = 0
+  let outputTokens = 0
+  let reasoningTokens = 0
+  let unattributedTokens = 0
+  let unattributedSessions = 0
+
   for (const s of uniqueSessions) {
-    const sessTs = s.updatedAt || 0
-    if (sessTs < heatmapCutoff) continue
+    const { buckets, unattributedTokens: sessUnattr } = extractSessionBucketsAndResidual(s)
 
-    // Attribute per-turn tokens to exact turn dates when available, and any remainder to session.updatedAt
-    let sumTurnTokens = 0
-    let sumTurnCached = 0
-    let sumTurnCount = 0
-    for (const t of s.turns) {
-      const ts = t.endedAt || t.startedAt || sessTs
-      const tTok = Math.max(0, t.input) + Math.max(0, t.cached) + Math.max(0, t.cacheWrite) + Math.max(0, t.output)
-      sumTurnTokens += tTok
-      sumTurnCached += Math.max(0, t.cached)
-      sumTurnCount += 1
-      if (ts >= heatmapCutoff) {
-        addDayBucket(heatmapDayMap, ts, s.key, tTok, t.cached, 1)
-      }
-      if (ts >= cutoff) {
-        addDayBucket(dayMap, ts, s.key, tTok, t.cached, 1)
-      }
+    // Track unattributable residuals explicitly when the session belongs to the scanned horizon,
+    // without ever dumping them onto a day, model, or narrow range window.
+    if (sessUnattr > 0 && (!(s.updatedAt > 0) || s.updatedAt >= heatmapCutoffMs)) {
+      unattributedTokens += sessUnattr
+      unattributedSessions += 1
     }
 
-    const remTokens = Math.max(0, s.totals.totalTokens - sumTurnTokens)
-    const remCached = Math.max(0, s.totals.cached - sumTurnCached)
-    const remTurns = Math.max(0, s.turnCount - sumTurnCount)
-    if (remTokens > 0 || remTurns > 0 || s.turns.length === 0) {
-      if (sessTs >= heatmapCutoff) {
-        addDayBucket(heatmapDayMap, sessTs, s.key, remTokens || (s.turns.length === 0 ? s.totals.totalTokens : 0), remCached, remTurns || (s.turns.length === 0 ? s.turnCount : 0))
-      }
-      if (sessTs >= cutoff) {
-        addDayBucket(dayMap, sessTs, s.key, remTokens || (s.turns.length === 0 ? s.totals.totalTokens : 0), remCached, remTurns || (s.turns.length === 0 ? s.turnCount : 0))
-      }
-    }
+    let proj: ResolvedProject | null = null
 
-    if (sessTs < cutoff) continue
+    for (const b of buckets) {
+      if (!b.date || b.date < cutoffDateKey || b.date > todayDateKey) continue
+      const bIn = Math.max(0, b.input || 0)
+      const bCached = Math.max(0, b.cached || 0)
+      const bWrite = Math.max(0, b.cacheWrite || 0)
+      const bOut = Math.max(0, b.output || 0)
+      const bReas = Math.max(0, b.reasoning || 0)
+      const bTok = bIn + bCached + bWrite + bOut
+      const bTurns = Math.max(0, b.turns || 0)
+      if (bTok <= 0 && bTurns <= 0) continue
 
-    sessionCount += 1
-    turnCount += s.turnCount
-    inputTokens += s.totals.input
-    cachedTokens += s.totals.cached
-    cacheWriteTokens += s.totals.cacheWrite
-    outputTokens += s.totals.output
-    reasoningTokens += s.totals.reasoning
+      const modelName = normalizeModelName(b.model) || UNKNOWN_MODEL_KEY
+      const hasRate = hasPublicModelRate(modelName === UNKNOWN_MODEL_KEY ? undefined : modelName)
+      const bucketCost = hasRate ? estimateCostUsd(modelName, bIn, bCached, bWrite, bOut) : null
 
-    const modelName = s.model || s.latestTurn?.model || '未知模型'
-    let mAcc = modelAccMap.get(modelName)
-    if (!mAcc) {
-      mAcc = {
-        model: modelName,
-        sources: new Set(),
-        sessionKeys: new Set(),
-        turnCount: 0,
-        input: 0,
-        cached: 0,
-        cacheWrite: 0,
-        output: 0,
-        reasoning: 0,
-        ttftSum: 0,
-        ttftCount: 0,
-        timedOut: 0,
-        timedGenMs: 0
-      }
-      modelAccMap.set(modelName, mAcc)
-    }
-    mAcc.sources.add(s.source)
-    mAcc.sessionKeys.add(s.key)
-    mAcc.turnCount += s.turnCount
-    mAcc.input += s.totals.input
-    mAcc.cached += s.totals.cached
-    mAcc.cacheWrite += s.totals.cacheWrite
-    mAcc.output += s.totals.output
-    mAcc.reasoning += s.totals.reasoning
+      activeSessionKeys.add(s.key)
+      turnCount += bTurns
+      inputTokens += bIn
+      cachedTokens += bCached
+      cacheWriteTokens += bWrite
+      outputTokens += bOut
+      reasoningTokens += bReas
 
-    for (const t of s.turns) {
-      if (t.ttftMs != null && Number.isFinite(t.ttftMs) && t.ttftMs >= 0) {
-        mAcc.ttftSum += t.ttftMs
-        mAcc.ttftCount += 1
+      // 1. Daily bucket (drives Heatmap AND CSV Export)
+      let dAcc = dayMap.get(b.date)
+      if (!dAcc) {
+        dAcc = {
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: 0,
+          reasoning: 0,
+          totalTokens: 0,
+          sessionKeys: new Set(),
+          turns: 0,
+          modelTokens: new Map(),
+          costUsd: 0,
+          pricedTokens: 0,
+          unpricedTokens: 0,
+          unpricedModels: new Set()
+        }
+        dayMap.set(b.date, dAcc)
       }
-      if (t.tps != null && Number.isFinite(t.tps) && t.tps > 0 && t.genMs != null && t.genMs > 0) {
-        mAcc.timedOut += t.tps * (t.genMs / 1000)
-        mAcc.timedGenMs += t.genMs
+      dAcc.input += bIn
+      dAcc.cached += bCached
+      dAcc.cacheWrite += bWrite
+      dAcc.output += bOut
+      dAcc.reasoning += bReas
+      dAcc.totalTokens += bTok
+      dAcc.sessionKeys.add(s.key)
+      dAcc.turns += bTurns
+      if (bTok > 0) {
+        dAcc.modelTokens.set(modelName, (dAcc.modelTokens.get(modelName) || 0) + bTok)
+        if (bucketCost != null) {
+          dAcc.costUsd += bucketCost
+          dAcc.pricedTokens += bTok
+        } else {
+          dAcc.unpricedTokens += bTok
+          dAcc.unpricedModels.add(modelName)
+        }
       }
-    }
 
-    let aAcc = agentAccMap.get(s.source)
-    if (!aAcc) {
-      aAcc = {
-        source: s.source,
-        sessionCount: 0,
-        turnCount: 0,
-        input: 0,
-        cached: 0,
-        cacheWrite: 0,
-        output: 0
+      // 2. Model bucket (attributed to bucket's real model)
+      let mAcc = modelAccMap.get(modelName)
+      if (!mAcc) {
+        mAcc = {
+          model: modelName,
+          sources: new Set(),
+          sessionKeys: new Set(),
+          turnCount: 0,
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: 0,
+          reasoning: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+          timedOut: 0,
+          timedGenMs: 0
+        }
+        modelAccMap.set(modelName, mAcc)
       }
-      agentAccMap.set(s.source, aAcc)
-    }
-    aAcc.sessionCount += 1
-    aAcc.turnCount += s.turnCount
-    aAcc.input += s.totals.input
-    aAcc.cached += s.totals.cached
-    aAcc.cacheWrite += s.totals.cacheWrite
-    aAcc.output += s.totals.output
+      mAcc.sources.add(s.source)
+      mAcc.sessionKeys.add(s.key)
+      mAcc.turnCount += bTurns
+      mAcc.input += bIn
+      mAcc.cached += bCached
+      mAcc.cacheWrite += bWrite
+      mAcc.output += bOut
+      mAcc.reasoning += bReas
+      if (b.ttftSumMs && b.ttftCount) {
+        mAcc.ttftSum += b.ttftSumMs
+        mAcc.ttftCount += b.ttftCount
+      }
+      if (b.timedOut && b.timedGenMs) {
+        mAcc.timedOut += b.timedOut
+        mAcc.timedGenMs += b.timedGenMs
+      }
 
-    const proj = resolveProject(s)
-    let pAcc = projectAccMap.get(proj.projectKey)
-    if (!pAcc) {
-      pAcc = {
-        projectKey: proj.projectKey,
-        projectName: proj.projectName,
-        projectPath: proj.projectPath,
-        sources: new Set(),
-        modelTokens: new Map(),
-        sessionKeys: new Set(),
-        turnCount: 0,
-        input: 0,
-        cached: 0,
-        cacheWrite: 0,
-        output: 0,
-        reasoning: 0,
-        ttftSum: 0,
-        ttftCount: 0,
-        timedOut: 0,
-        timedGenMs: 0,
-        costUsd: 0,
-        hasCost: false
+      // 3. Agent bucket
+      let aAcc = agentAccMap.get(s.source)
+      if (!aAcc) {
+        aAcc = {
+          source: s.source,
+          sessionKeys: new Set(),
+          turnCount: 0,
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: 0
+        }
+        agentAccMap.set(s.source, aAcc)
       }
-      projectAccMap.set(proj.projectKey, pAcc)
-    }
-    if (!pAcc.projectPath && proj.projectPath) pAcc.projectPath = proj.projectPath
-    pAcc.sources.add(s.source)
-    pAcc.sessionKeys.add(s.key)
-    pAcc.turnCount += s.turnCount
-    pAcc.input += s.totals.input
-    pAcc.cached += s.totals.cached
-    pAcc.cacheWrite += s.totals.cacheWrite
-    pAcc.output += s.totals.output
-    pAcc.reasoning += s.totals.reasoning
-    pAcc.modelTokens.set(modelName, (pAcc.modelTokens.get(modelName) || 0) + s.totals.totalTokens)
-    const sessCost = estimateCostUsd(
-      modelName,
-      s.totals.input,
-      s.totals.cached,
-      s.totals.cacheWrite,
-      s.totals.output
-    )
-    if (sessCost != null) {
-      pAcc.costUsd += sessCost
-      pAcc.hasCost = true
-    }
-    for (const t of s.turns) {
-      if (t.ttftMs != null && Number.isFinite(t.ttftMs) && t.ttftMs >= 0) {
-        pAcc.ttftSum += t.ttftMs
-        pAcc.ttftCount += 1
+      aAcc.sessionKeys.add(s.key)
+      aAcc.turnCount += bTurns
+      aAcc.input += bIn
+      aAcc.cached += bCached
+      aAcc.cacheWrite += bWrite
+      aAcc.output += bOut
+
+      // 4. Project bucket
+      if (!proj) proj = resolveProject(s)
+      let pAcc = projectAccMap.get(proj.projectKey)
+      if (!pAcc) {
+        pAcc = {
+          projectKey: proj.projectKey,
+          projectName: proj.projectName,
+          projectPath: proj.projectPath,
+          sources: new Set(),
+          modelTokens: new Map(),
+          sessionKeys: new Set(),
+          turnCount: 0,
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: 0,
+          reasoning: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+          timedOut: 0,
+          timedGenMs: 0,
+          costUsd: 0,
+          pricedTokens: 0,
+          unpricedTokens: 0,
+          unpricedModels: new Set()
+        }
+        projectAccMap.set(proj.projectKey, pAcc)
       }
-      if (t.tps != null && Number.isFinite(t.tps) && t.tps > 0 && t.genMs != null && t.genMs > 0) {
-        pAcc.timedOut += t.tps * (t.genMs / 1000)
-        pAcc.timedGenMs += t.genMs
+      if (!pAcc.projectPath && proj.projectPath) pAcc.projectPath = proj.projectPath
+      pAcc.sources.add(s.source)
+      pAcc.sessionKeys.add(s.key)
+      pAcc.turnCount += bTurns
+      pAcc.input += bIn
+      pAcc.cached += bCached
+      pAcc.cacheWrite += bWrite
+      pAcc.output += bOut
+      pAcc.reasoning += bReas
+      if (bTok > 0) {
+        pAcc.modelTokens.set(modelName, (pAcc.modelTokens.get(modelName) || 0) + bTok)
+        if (bucketCost != null) {
+          pAcc.costUsd += bucketCost
+          pAcc.pricedTokens += bTok
+        } else {
+          pAcc.unpricedTokens += bTok
+          pAcc.unpricedModels.add(modelName)
+        }
+      }
+      if (b.ttftSumMs && b.ttftCount) {
+        pAcc.ttftSum += b.ttftSumMs
+        pAcc.ttftCount += b.ttftCount
+      }
+      if (b.timedOut && b.timedGenMs) {
+        pAcc.timedOut += b.timedOut
+        pAcc.timedGenMs += b.timedGenMs
       }
     }
   }
 
+  const sessionCount = activeSessionKeys.size
   const totalTokens = inputTokens + cachedTokens + cacheWriteTokens + outputTokens
   const cachePct = calcCachePct(inputTokens, cachedTokens, cacheWriteTokens)
 
@@ -567,9 +698,8 @@ export function buildUsageHistory(
   }
   const { currentStreakDays, longestStreakDays } = computeStreaks(activeRangeDates, nowMs)
 
-  // Build 365-day heatmap (for the selected range if <365d, highlight cells in range and dim outside; or use heatmapDayMap for 365d)
-  const sourceHeatmap = range === 'all' ? heatmapDayMap : dayMap
-  const nonZeroValues = [...sourceHeatmap.values()]
+  // Build 365-day heatmap from the exact same range-filtered dayMap
+  const nonZeroValues = [...dayMap.values()]
     .map((b) => b.totalTokens)
     .filter((v) => v > 0)
     .sort((a, b) => a - b)
@@ -581,31 +711,65 @@ export function buildUsageHistory(
   const p50 = quantile(0.5)
   const p75 = quantile(0.75)
 
-  const todayStart = startOfLocalDayMs(nowMs)
   const heatmapDays: DailyHeatmapCell[] = []
   for (let i = HEATMAP_DAYS - 1; i >= 0; i--) {
-    const ts = todayStart - i * DAY_MS
+    const ts = shiftLocalDayMs(nowMs, -i)
     const dateKey = toLocalDateKey(ts)
-    const b = sourceHeatmap.get(dateKey)
+    const b = dayMap.get(dateKey)
     const tok = b?.totalTokens || 0
+    const dIn = b?.input || 0
+    const dCached = b?.cached || 0
+    const dWrite = b?.cacheWrite || 0
+    const dOut = b?.output || 0
+    const dReas = b?.reasoning || 0
+    const dCov = computePricingCoverage(
+      b?.pricedTokens || 0,
+      b?.unpricedTokens || 0,
+      b?.unpricedModels.size || 0
+    )
+    const dayModels = b
+      ? [...b.modelTokens.entries()].sort((a, c) => c[1] - a[1]).map(([name]) => name)
+      : []
     heatmapDays.push({
       date: dateKey,
+      inputTokens: dIn,
+      cachedTokens: dCached,
+      cacheWriteTokens: dWrite,
+      outputTokens: dOut,
+      reasoningTokens: dReas,
       totalTokens: tok,
-      cachedTokens: b?.cachedTokens || 0,
+      cachePct: calcCachePct(dIn, dCached, dWrite),
       sessions: b?.sessionKeys.size || 0,
       turns: b?.turns || 0,
+      models: dayModels,
+      estimatedCostUsd: dCov.pricedTokens > 0 ? b!.costUsd : null,
+      pricingCoverage: dCov,
       level: computeHeatmapLevel(tok, maxTokens, p25, p50, p75)
     })
   }
 
+  let totalCostUsd = 0
+  let totalPricedTokens = 0
+  let totalUnpricedTokens = 0
+  let totalUnpricedModelCount = 0
+
   const models: ModelUsageSummary[] = [...modelAccMap.values()]
     .map((m) => {
       const mTotal = m.input + m.cached + m.cacheWrite + m.output
-      const cost = estimateCostUsd(m.model, m.input, m.cached, m.cacheWrite, m.output)
-      if (cost != null) {
+      const hasRate = hasPublicModelRate(m.model === UNKNOWN_MODEL_KEY ? undefined : m.model)
+      const cost = hasRate ? estimateCostUsd(m.model, m.input, m.cached, m.cacheWrite, m.output) : null
+      if (cost != null && mTotal > 0) {
         totalCostUsd += cost
-        hasAnyPricedCost = true
+        totalPricedTokens += mTotal
+      } else if (mTotal > 0) {
+        totalUnpricedTokens += mTotal
+        totalUnpricedModelCount += 1
       }
+      const mCov = computePricingCoverage(
+        cost != null ? mTotal : 0,
+        cost != null ? 0 : mTotal,
+        cost != null || mTotal <= 0 ? 0 : 1
+      )
       return {
         model: m.model,
         sources: [...m.sources],
@@ -620,18 +784,26 @@ export function buildUsageHistory(
         cachePct: calcCachePct(m.input, m.cached, m.cacheWrite),
         avgTtftMs: m.ttftCount > 0 ? m.ttftSum / m.ttftCount : null,
         avgTps: m.timedOut > 0 && m.timedGenMs > 0 ? m.timedOut / (m.timedGenMs / 1000) : null,
-        estimatedCostUsd: cost,
+        estimatedCostUsd: cost != null && mTotal > 0 ? cost : null,
+        hasPublicRate: hasRate,
+        pricingCoverage: mCov,
         sharePct: totalTokens > 0 ? Math.round((mTotal / totalTokens) * 1000) / 10 : 0
       }
     })
     .sort((a, b) => b.totalTokens - a.totalTokens)
+
+  const pricingCoverage = computePricingCoverage(
+    totalPricedTokens,
+    totalUnpricedTokens,
+    totalUnpricedModelCount
+  )
 
   const agents: AgentUsageSummary[] = [...agentAccMap.values()]
     .map((a) => {
       const aTotal = a.input + a.cached + a.cacheWrite + a.output
       return {
         source: a.source,
-        sessionCount: a.sessionCount,
+        sessionCount: a.sessionKeys.size,
         turnCount: a.turnCount,
         totalTokens: aTotal,
         cachedTokens: a.cached,
@@ -647,6 +819,7 @@ export function buildUsageHistory(
       const topModels = [...p.modelTokens.entries()]
         .sort((a, b) => b[1] - a[1])
         .map(([name]) => name)
+      const pCov = computePricingCoverage(p.pricedTokens, p.unpricedTokens, p.unpricedModels.size)
       return {
         projectKey: p.projectKey,
         projectName: p.projectName,
@@ -664,7 +837,8 @@ export function buildUsageHistory(
         cachePct: calcCachePct(p.input, p.cached, p.cacheWrite),
         avgTtftMs: p.ttftCount > 0 ? p.ttftSum / p.ttftCount : null,
         avgTps: p.timedOut > 0 && p.timedGenMs > 0 ? p.timedOut / (p.timedGenMs / 1000) : null,
-        estimatedCostUsd: p.hasCost ? p.costUsd : null,
+        estimatedCostUsd: pCov.pricedTokens > 0 ? p.costUsd : null,
+        pricingCoverage: pCov,
         sharePct: totalTokens > 0 ? Math.round((pTotal / totalTokens) * 1000) / 10 : 0
       }
     })
@@ -673,6 +847,8 @@ export function buildUsageHistory(
   return {
     generatedAt: nowMs,
     range,
+    scanWindowDays: options?.scanWindowDays ?? HISTORY_SCAN_WINDOW_DAYS,
+    perSourceSessionCap: options?.perSourceSessionCap ?? HISTORY_PER_SOURCE_SESSION_CAP,
     sessionCount,
     turnCount,
     totalTokens,
@@ -686,7 +862,10 @@ export function buildUsageHistory(
     activeDays: activeRangeDates.size,
     currentStreakDays,
     longestStreakDays,
-    estimatedCostUsd: hasAnyPricedCost ? totalCostUsd : null,
+    estimatedCostUsd: pricingCoverage.pricedTokens > 0 ? totalCostUsd : null,
+    pricingCoverage,
+    unattributedTokens,
+    unattributedSessions,
     heatmapDays,
     models,
     agents,

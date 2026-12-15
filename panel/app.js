@@ -23,6 +23,16 @@ const THEME_ORDER = ['auto', 'light', 'dark']
 const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
 const COLLAPSIBLE_SECTIONS = ['controls', 'cacheHealth', 'turns', 'sessions']
 const COLLAPSED_STORAGE_LOCAL_KEY = 'orca-turn-metrics:collapsedSections'
+const VALUE_MODE_LOCAL_KEY = 'orca-turn-metrics:valueDisplayMode'
+
+function normalizeHistoryRangeUi(v) {
+  if (v === '7d' || v === '30d' || v === '90d' || v === '365d') return v
+  return '365d'
+}
+
+function normalizeValueDisplayModeUi(v) {
+  return v === 'tokens-only' ? 'tokens-only' : 'api-value'
+}
 const COLLAPSE_SECTION_DOM = {
   controls: { cardId: 'controlsSection', btnId: 'controlsCollapseBtn' },
   cacheHealth: { cardId: 'cacheHealthCard', btnId: 'cacheHealthCollapseBtn' },
@@ -626,7 +636,13 @@ const el = (id) => document.getElementById(id)
 
 let activeMainTab = 'history'
 let activeHistSub = 'overview'
-let activeRange = 'all'
+let activeRange = '365d'
+let valueDisplayMode = 'api-value'
+let valueModeMutationSeq = 0
+let pendingValueMode = null
+let exportFeedbackTimer = null
+let exportFeedbackKey = ''
+let exportFeedbackTone = 'ok'
 let activeThemeMode = 'auto'
 let activeLangPref = 'auto'
 let activeLang = 'en'
@@ -964,6 +980,37 @@ function applyStaticTranslations() {
     for (let i = 0; i < spans.length && i < d.heatmapWeekdays.length; i++) {
       setTextIfChanged(spans[i], d.heatmapWeekdays[i])
     }
+  }
+
+  const rangeButtons = el('rangeCtrl')?.querySelectorAll?.('button') || []
+  for (const btn of rangeButtons) {
+    if (btn.dataset?.range) {
+      btn.classList.toggle('on', normalizeHistoryRangeUi(btn.dataset.range) === activeRange)
+    }
+  }
+
+  syncValueModeButtons()
+
+  const exportBtn = el('exportCsvBtn')
+  if (exportBtn) {
+    setTitleIfChanged(exportBtn, d.exportCsvTitle)
+    setAttrIfChanged(exportBtn, 'aria-label', d.exportCsvTitle)
+  }
+  const feedbackEl = el('exportFeedback')
+  if (feedbackEl && exportFeedbackKey && typeof d[exportFeedbackKey] === 'string') {
+    setTextIfChanged(feedbackEl, d[exportFeedbackKey])
+  }
+
+  const scopeNoteEl = el('historyScopeNote')
+  if (scopeNoteEl) {
+    setTextIfChanged(
+      scopeNoteEl,
+      I18N.formatHistoryScopeNote(
+        lastHistory?.scanWindowDays || 365,
+        lastHistory?.perSourceSessionCap || 400,
+        activeLang
+      )
+    )
   }
 
   const tipEl = el('heatmapTip')
@@ -1837,10 +1884,20 @@ function renderProjects(projects, opts = {}) {
       scheduleBarWidth(r.fill, Math.min(100, Math.max(2, p.sharePct)), isNew, opts.immediate)
       syncSourcePills(r.pillsWrap, p.sources)
 
-      const costPart =
-        p.estimatedCostUsd != null
-          ? `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(p.estimatedCostUsd))}</strong></span>`
-          : ''
+      const showValue = valueDisplayMode !== 'tokens-only'
+      let costPart = ''
+      if (showValue) {
+        const pCov = p.pricingCoverage
+        if (pCov && pCov.pricedTokens === 0 && p.totalTokens > 0) {
+          costPart = `<span>${escapeHtml(d.cardCost)} <span class="unpriced-tag" title="${escapeHtml(d.noPublicRatesTitle)}">${escapeHtml(d.unpricedModelCard)}</span></span>`
+        } else if (p.estimatedCostUsd != null) {
+          const partialNote =
+            pCov && pCov.coveragePct > 0 && pCov.coveragePct < 100
+              ? ` <span class="cov-note" title="${escapeHtml(I18N.formatPricingCoverageTitle(pCov.coveragePct, fmtTokens(pCov.pricedTokens), fmtTokens(p.totalTokens), pCov.unpricedModelCount, activeLang))}">${escapeHtml(I18N.formatProjectPartialCoverage(pCov.coveragePct, activeLang))}</span>`
+              : ''
+          costPart = `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(p.estimatedCostUsd))}</strong>${partialNote}</span>`
+        }
+      }
       const speedPart =
         p.avgTps != null || p.avgTtftMs != null
           ? `<span>${fmtTtft(p.avgTtftMs)} · ${fmtTps(p.avgTps, false)}</span>`
@@ -1913,10 +1970,15 @@ function renderModels(models, agents, opts = {}) {
       scheduleBarWidth(r.fill, Math.min(100, Math.max(2, m.sharePct)), isNew, opts.immediate)
       syncSourcePills(r.pillsWrap, m.sources)
 
-      const costPart =
-        m.estimatedCostUsd != null
-          ? `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
-          : ''
+      const showValue = valueDisplayMode !== 'tokens-only'
+      let costPart = ''
+      if (showValue) {
+        if (m.estimatedCostUsd != null) {
+          costPart = `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
+        } else if (m.totalTokens > 0) {
+          costPart = `<span>${escapeHtml(d.cardCost)} <span class="unpriced-tag" title="${escapeHtml(d.noPublicRatesTitle)}">${escapeHtml(d.unpricedModelCard)}</span></span>`
+        }
+      }
       const speedPart =
         m.avgTps != null || m.avgTtftMs != null
           ? `<span>${fmtTtft(m.avgTtftMs)} · ${fmtTps(m.avgTps, false)}</span>`
@@ -1947,12 +2009,21 @@ function renderModels(models, agents, opts = {}) {
 
 function renderHistory(data, opts = {}) {
   if (!data) return
+  lastHistory = data
   const immediate = Boolean(opts.immediate)
   const animateReveal = Boolean(opts.animateReveal)
   const lang = activeLang
+  const d = I18N.dict(lang)
+  const normRange = normalizeHistoryRangeUi(data.range)
 
   for (const btn of el('rangeCtrl').querySelectorAll('button')) {
-    btn.classList.toggle('on', btn.dataset.range === data.range)
+    btn.classList.toggle('on', normalizeHistoryRangeUi(btn.dataset.range) === normRange)
+  }
+
+  const showValue = valueDisplayMode !== 'tokens-only'
+  const costTile = el('kpiCostTile')
+  if (costTile) {
+    setStylePropIfChanged(costTile, 'display', showValue ? 'flex' : 'none')
   }
 
   if (animateReveal && !reducedMotion) {
@@ -2003,13 +2074,84 @@ function renderHistory(data, opts = {}) {
     (v) => I18N.formatStreakDays(Math.round(v), lang),
     { duration: kpiDuration, immediate }
   )
-  tweener.setNumber(
-    'hCost',
-    el('hCost'),
-    data.estimatedCostUsd != null && data.estimatedCostUsd > 0 ? data.estimatedCostUsd : null,
-    (v) => fmtCost(v),
-    { duration: kpiDuration, immediate, fallback: '-' }
-  )
+
+  const cov = data.pricingCoverage
+  const totalTok = data.totalTokens || 0
+  const costSubEl = el('hCostSub')
+  if (showValue) {
+    if (totalTok <= 0) {
+      tweener.setNumber('hCost', el('hCost'), null, (v) => fmtCost(v), {
+        duration: kpiDuration,
+        immediate: true,
+        fallback: '—'
+      })
+      if (costSubEl) {
+        setStylePropIfChanged(costSubEl, 'display', 'none')
+        setTextIfChanged(costSubEl, '')
+      }
+      if (costTile) setTitleIfChanged(costTile, '')
+    } else if (cov && cov.pricedTokens === 0) {
+      tweener.setNumber('hCost', el('hCost'), null, (v) => fmtCost(v), {
+        duration: kpiDuration,
+        immediate: true,
+        fallback: '—'
+      })
+      if (costSubEl) {
+        setStylePropIfChanged(costSubEl, 'display', 'block')
+        costSubEl.classList.remove('is-partial')
+        setTextIfChanged(costSubEl, d.noPublicRates)
+      }
+      if (costTile) setTitleIfChanged(costTile, d.noPublicRatesTitle)
+    } else if (data.estimatedCostUsd != null && data.estimatedCostUsd >= 0) {
+      tweener.setNumber(
+        'hCost',
+        el('hCost'),
+        data.estimatedCostUsd > 0 ? data.estimatedCostUsd : 0.0001,
+        (v) => fmtCost(v),
+        { duration: kpiDuration, immediate, fallback: '—' }
+      )
+      if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
+        const subText = I18N.formatPricingCoverageSub(
+          cov.coveragePct,
+          cov.unpricedModelCount,
+          lang
+        )
+        const titleText = I18N.formatPricingCoverageTitle(
+          cov.coveragePct,
+          fmtTokens(cov.pricedTokens),
+          fmtTokens(totalTok),
+          cov.unpricedModelCount,
+          lang
+        )
+        if (costSubEl) {
+          setStylePropIfChanged(costSubEl, 'display', 'block')
+          costSubEl.classList.add('is-partial')
+          setTextIfChanged(costSubEl, subText)
+        }
+        if (costTile) setTitleIfChanged(costTile, titleText)
+      } else {
+        if (costSubEl) {
+          setStylePropIfChanged(costSubEl, 'display', 'none')
+          costSubEl.classList.remove('is-partial')
+          setTextIfChanged(costSubEl, '')
+        }
+        if (costTile) setTitleIfChanged(costTile, d.fullPricingCoverageTitle)
+      }
+    } else {
+      tweener.setNumber('hCost', el('hCost'), null, (v) => fmtCost(v), {
+        duration: kpiDuration,
+        immediate: true,
+        fallback: '—'
+      })
+      if (costSubEl) {
+        setStylePropIfChanged(costSubEl, 'display', 'block')
+        costSubEl.classList.remove('is-partial')
+        setTextIfChanged(costSubEl, d.noPublicRates)
+      }
+      if (costTile) setTitleIfChanged(costTile, d.noPublicRatesTitle)
+    }
+  }
+
   tweener.setNumber(
     'hCacheSaved',
     el('hCacheSaved'),
@@ -2035,16 +2177,433 @@ function renderHistory(data, opts = {}) {
   setTextIfChanged(
     el('heatmapSummary'),
     I18N.formatHeatmapSummary(
-      data.range,
+      normRange,
       fmtTokens(data.totalTokens || 0),
       data.activeDays || 0,
       activeLang
     )
   )
 
+  const unattrEl = el('historyUnattrNotice')
+  if (unattrEl) {
+    const unattrTok = Math.max(0, Number(data.unattributedTokens || 0))
+    if (unattrTok > 0) {
+      setStylePropIfChanged(unattrEl, 'display', 'block')
+      setTextIfChanged(
+        unattrEl,
+        I18N.formatUnattributedNotice(fmtTokens(unattrTok), data.unattributedSessions || 1, lang)
+      )
+    } else {
+      setStylePropIfChanged(unattrEl, 'display', 'none')
+      setTextIfChanged(unattrEl, '')
+    }
+  }
+
+  const scopeNoteEl = el('historyScopeNote')
+  if (scopeNoteEl) {
+    setTextIfChanged(
+      scopeNoteEl,
+      I18N.formatHistoryScopeNote(
+        data.scanWindowDays || 365,
+        data.perSourceSessionCap || 400,
+        lang
+      )
+    )
+  }
+
+  const exportBtn = el('exportCsvBtn')
+  if (exportBtn) exportBtn.disabled = false
+
   renderHeatmap(data.heatmapDays || [], { animateReveal })
   renderProjects(data.projects || [], { animateReveal, immediate })
   renderModels(data.models || [], data.agents || [], { animateReveal, immediate })
+}
+
+/* ========== Value Display Mode & Reconciled CSV Export ========== */
+
+function persistValueDisplayModeLocal(mode) {
+  try {
+    localStorage.setItem(VALUE_MODE_LOCAL_KEY, normalizeValueDisplayModeUi(mode))
+  } catch {
+    /* ignore storage failures in sandboxed frames */
+  }
+}
+
+function loadValueDisplayModeLocal() {
+  try {
+    return normalizeValueDisplayModeUi(localStorage.getItem(VALUE_MODE_LOCAL_KEY))
+  } catch {
+    return 'api-value'
+  }
+}
+
+function syncValueModeButtons() {
+  const ctrl = el('valueModeCtrl')
+  if (!ctrl) return
+  const d = I18N.dict(activeLang)
+  setAttrIfChanged(ctrl, 'aria-label', d.valueModeCtrlAria)
+  for (const btn of ctrl.querySelectorAll('button[data-value-mode]')) {
+    const m = normalizeValueDisplayModeUi(btn.dataset.valueMode)
+    const isOn = m === valueDisplayMode
+    btn.classList.toggle('on', isOn)
+    setAttrIfChanged(btn, 'aria-pressed', isOn ? 'true' : 'false')
+    setTitleIfChanged(btn, m === 'tokens-only' ? d.valueModeTokensTitle : d.valueModeApiTitle)
+  }
+}
+
+function applyValueDisplayModeUi() {
+  syncValueModeButtons()
+  if (lastHistory) {
+    renderHistory(lastHistory, { immediate: true })
+  }
+  if (cacheHealthBase) {
+    renderCacheHealth(cacheHealthBase)
+  }
+}
+
+async function setValueDisplayMode(nextModeInput) {
+  const nextMode = normalizeValueDisplayModeUi(nextModeInput)
+  if (nextMode === valueDisplayMode) return
+  const prevMode = valueDisplayMode
+  valueDisplayMode = nextMode
+  persistValueDisplayModeLocal(nextMode)
+  applyValueDisplayModeUi()
+
+  if (!bridge.canRequest()) return
+  const seq = ++valueModeMutationSeq
+  pendingValueMode = nextMode
+  try {
+    const updated = await bridge.request('setValueDisplayMode', { mode: nextMode })
+    clearSettingsNotice()
+    if (seq === valueModeMutationSeq) {
+      pendingValueMode = null
+      if (updated) render(updated, { immediate: true, preserveClockOffset: true })
+    }
+  } catch {
+    if (seq === valueModeMutationSeq) {
+      pendingValueMode = null
+      valueDisplayMode =
+        lastState?.valueDisplayMode !== undefined
+          ? normalizeValueDisplayModeUi(lastState.valueDisplayMode)
+          : prevMode
+      persistValueDisplayModeLocal(valueDisplayMode)
+      applyValueDisplayModeUi()
+    }
+    showSettingsNotice(null, 'storageSaveFailed')
+  }
+}
+
+function getValueDisplayMode() {
+  return valueDisplayMode
+}
+
+function neutralizeCsvFormula(raw) {
+  const str = String(raw ?? '')
+  if (!str) return ''
+  const first = str.charAt(0)
+  if (
+    first === '=' ||
+    first === '+' ||
+    first === '-' ||
+    first === '@' ||
+    first === '\t' ||
+    first === '\r' ||
+    /^[ \t\r]+[=+\-@]/.test(str)
+  ) {
+    return `'${str}`
+  }
+  return str
+}
+
+function escapeCsvCell(value) {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : ''
+  }
+  const safe = neutralizeCsvFormula(String(value))
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`
+  }
+  return safe
+}
+
+function formatCsvUsd(usd) {
+  if (usd == null || !Number.isFinite(usd) || usd < 0) return ''
+  return usd.toFixed(4)
+}
+
+function buildHistoryCsv(historyData, opts = {}) {
+  if (!historyData) return ''
+  const mode = normalizeValueDisplayModeUi(
+    opts.valueDisplayMode !== undefined ? opts.valueDisplayMode : valueDisplayMode
+  )
+  const includeCost = mode !== 'tokens-only'
+  const lang = opts.lang === 'zh' || opts.lang === 'en' ? opts.lang : activeLang
+  const normRange = normalizeHistoryRangeUi(historyData.range)
+  const rangeDays =
+    normRange === '7d' ? 7 : normRange === '30d' ? 30 : normRange === '90d' ? 90 : 365
+
+  const headers = [
+    'row_type',
+    'date',
+    'name',
+    'agents',
+    'sessions',
+    'turns',
+    'input_tokens',
+    'cache_read_tokens',
+    'cache_write_tokens',
+    'output_tokens',
+    'reasoning_tokens',
+    'total_tokens',
+    'cache_hit_pct'
+  ]
+  if (includeCost) {
+    headers.push('est_api_value_usd', 'pricing_coverage_pct')
+  }
+
+  const rows = [headers.map(escapeCsvCell).join(',')]
+  const pushRow = (cells) => {
+    rows.push(cells.map(escapeCsvCell).join(','))
+  }
+
+  const allDays = Array.isArray(historyData.heatmapDays) ? historyData.heatmapDays : []
+  const scopedDays = allDays.slice(-rangeDays)
+  for (const day of scopedDays) {
+    const dayModels = Array.isArray(day.models)
+      ? day.models.map((m) => I18N.translateModelName(m, lang)).join('; ')
+      : ''
+    const base = [
+      'daily',
+      day.date || '',
+      dayModels,
+      '',
+      day.sessions || 0,
+      day.turns || 0,
+      day.inputTokens || 0,
+      day.cachedTokens || 0,
+      day.cacheWriteTokens || 0,
+      day.outputTokens || 0,
+      day.reasoningTokens || 0,
+      day.totalTokens || 0,
+      day.cachePct || 0
+    ]
+    if (includeCost) {
+      const cov = day.pricingCoverage
+      base.push(
+        formatCsvUsd(day.estimatedCostUsd),
+        (day.totalTokens || 0) > 0 && cov ? cov.coveragePct : ''
+      )
+    }
+    pushRow(base)
+  }
+
+  for (const m of historyData.models || []) {
+    const base = [
+      'model',
+      normRange,
+      I18N.translateModelName(m.model, lang),
+      Array.isArray(m.sources) ? m.sources.join(';') : '',
+      m.sessionCount || 0,
+      m.turnCount || 0,
+      m.input || 0,
+      m.cached || 0,
+      m.cacheWrite || 0,
+      m.output || 0,
+      m.reasoning || 0,
+      m.totalTokens || 0,
+      m.cachePct || 0
+    ]
+    if (includeCost) {
+      const cov = m.pricingCoverage
+      base.push(
+        formatCsvUsd(m.estimatedCostUsd),
+        (m.totalTokens || 0) > 0 && cov ? cov.coveragePct : m.hasPublicRate ? 100 : 0
+      )
+    }
+    pushRow(base)
+  }
+
+  for (const p of historyData.projects || []) {
+    const base = [
+      'project',
+      normRange,
+      I18N.translateProjectName(p.projectKey, p.projectName, lang),
+      Array.isArray(p.sources) ? p.sources.join(';') : '',
+      p.sessionCount || 0,
+      p.turnCount || 0,
+      p.input || 0,
+      p.cached || 0,
+      p.cacheWrite || 0,
+      p.output || 0,
+      p.reasoning || 0,
+      p.totalTokens || 0,
+      p.cachePct || 0
+    ]
+    if (includeCost) {
+      const cov = p.pricingCoverage
+      base.push(
+        formatCsvUsd(p.estimatedCostUsd),
+        (p.totalTokens || 0) > 0 && cov ? cov.coveragePct : ''
+      )
+    }
+    pushRow(base)
+  }
+
+  const summaryBase = [
+    'summary',
+    normRange,
+    'TOTAL',
+    '',
+    historyData.sessionCount || 0,
+    historyData.turnCount || 0,
+    historyData.inputTokens || 0,
+    historyData.cachedTokens || 0,
+    historyData.cacheWriteTokens || 0,
+    historyData.outputTokens || 0,
+    historyData.reasoningTokens || 0,
+    historyData.totalTokens || 0,
+    historyData.cachePct || 0
+  ]
+  if (includeCost) {
+    const cov = historyData.pricingCoverage
+    summaryBase.push(
+      formatCsvUsd(historyData.estimatedCostUsd),
+      (historyData.totalTokens || 0) > 0 && cov ? cov.coveragePct : ''
+    )
+  }
+  pushRow(summaryBase)
+
+  if ((historyData.unattributedTokens || 0) > 0) {
+    const unattrBase = [
+      'unattributed',
+      'unknown',
+      'UNATTRIBUTED_EXCLUDED',
+      '',
+      historyData.unattributedSessions || 0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      historyData.unattributedTokens || 0,
+      0
+    ]
+    if (includeCost) {
+      unattrBase.push('', '')
+    }
+    pushRow(unattrBase)
+  }
+
+  return `\uFEFF${rows.join('\r\n')}\r\n`
+}
+
+function showExportFeedback(key, tone = 'ok') {
+  const feedbackEl = el('exportFeedback')
+  exportFeedbackKey = key
+  exportFeedbackTone = tone
+  if (feedbackEl) {
+    const d = I18N.dict(activeLang)
+    setTextIfChanged(feedbackEl, d[key] || '')
+    setClassIfChanged(feedbackEl, `export-feedback is-${tone}`)
+    setStylePropIfChanged(feedbackEl, 'display', 'inline-flex')
+  }
+  if (exportFeedbackTimer) clearTimeout(exportFeedbackTimer)
+  exportFeedbackTimer = setTimeout(() => {
+    exportFeedbackTimer = null
+    exportFeedbackKey = ''
+    if (feedbackEl) {
+      setStylePropIfChanged(feedbackEl, 'display', 'none')
+      setTextIfChanged(feedbackEl, '')
+    }
+  }, 3000)
+}
+
+function triggerBrowserBlobDownload(filename, csvText) {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    throw new Error('Blob download unavailable')
+  }
+  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.style.display = 'none'
+  document.body?.appendChild?.(link)
+  link.click()
+  link.remove?.()
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url)
+    } catch {
+      /* ignore */
+    }
+  }, 1000)
+}
+
+async function exportHistoryCsv() {
+  if (!lastHistory) {
+    showExportFeedback('exportCsvNoData', 'err')
+    return { status: 'empty' }
+  }
+  const normRange = normalizeHistoryRangeUi(lastHistory.range)
+  const allDays = Array.isArray(lastHistory.heatmapDays) ? lastHistory.heatmapDays : []
+  const lastDate = allDays.length > 0 && allDays[allDays.length - 1]?.date ? allDays[allDays.length - 1].date : 'export'
+  const suggestedName = `orca-turn-metrics-${normRange}-${lastDate}.csv`
+  // Build CSV synchronously inside the click handler before awaiting so host files.saveAs keeps user activation.
+  const csvText = buildHistoryCsv(lastHistory, {
+    valueDisplayMode,
+    lang: activeLang
+  })
+
+  if (!IS_POPOVER) {
+    const directSaveAs = typeof window.orca?.files?.saveAs === 'function'
+    const hostSaveAs =
+      !directSaveAs &&
+      typeof window.orca?.host?.has === 'function' &&
+      window.orca.host.has('files.saveAs') &&
+      typeof window.orca?.host?.call === 'function'
+    if (directSaveAs || hostSaveAs) {
+      try {
+        const res = directSaveAs
+          ? await window.orca.files.saveAs({
+              suggestedName,
+              mimeType: 'text/csv;charset=utf-8',
+              data: csvText
+            })
+          : await window.orca.host.call('files.saveAs', {
+              suggestedName,
+              mimeType: 'text/csv;charset=utf-8',
+              data: csvText
+            })
+        if (res && res.status === 'cancelled') {
+          return { status: 'cancelled', method: 'files.saveAs' }
+        }
+        showExportFeedback('exportCsvSaved', 'ok')
+        return { status: 'saved', method: 'files.saveAs', suggestedName }
+      } catch (err) {
+        const code = err && typeof err === 'object' ? err.code : ''
+        if (code === 'cancelled') {
+          return { status: 'cancelled', method: 'files.saveAs' }
+        }
+        // Only fall back to browser download when host saveAs is unavailable in this frame.
+        if (code !== 'not_permitted' && code !== 'unknown_method' && code !== 'unavailable') {
+          showExportFeedback('exportCsvFailed', 'err')
+          return { status: 'failed', method: 'files.saveAs' }
+        }
+      }
+    }
+  }
+
+  try {
+    triggerBrowserBlobDownload(suggestedName, csvText)
+    showExportFeedback('exportCsvSaved', 'ok')
+    return { status: 'saved', method: 'blob', suggestedName }
+  } catch {
+    showExportFeedback('exportCsvFailed', 'err')
+    return { status: 'failed', method: 'blob' }
+  }
 }
 
 /* ========== Cache Freshness Card & Live 1s Countdown ========== */
@@ -2196,7 +2755,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   )
 
   const costEl = el('chCostText')
-  if (live.coldCostUsd != null && live.warmCostUsd != null) {
+  if (valueDisplayMode !== 'tokens-only' && live.coldCostUsd != null && live.warmCostUsd != null) {
     const coldStr = fmtCost(live.coldCostUsd)
     const warmStr = fmtCost(live.warmCostUsd)
     if (coldStr !== '-' && warmStr !== '-') {
@@ -2888,6 +3447,18 @@ function render(state, opts = {}) {
   }
   applyCollapsedSectionsUi()
 
+  if (state.valueDisplayMode !== undefined && pendingValueMode === null) {
+    const nextValueMode = normalizeValueDisplayModeUi(state.valueDisplayMode)
+    if (nextValueMode !== valueDisplayMode) {
+      valueDisplayMode = nextValueMode
+      persistValueDisplayModeLocal(nextValueMode)
+      syncValueModeButtons()
+      if (lastHistory) renderHistory(lastHistory, { immediate: true })
+    } else {
+      syncValueModeButtons()
+    }
+  }
+
   if (!initialTabApplied) {
     initialTabApplied = true
     const preferred = state.config?.defaultPanelTab === 'live' ? 'live' : 'history'
@@ -3246,6 +3817,10 @@ function disposePanel() {
     clearTimeout(settingsNoticeTimer)
     settingsNoticeTimer = null
   }
+  if (exportFeedbackTimer) {
+    clearTimeout(exportFeedbackTimer)
+    exportFeedbackTimer = null
+  }
   closeSseSource()
   for (const fn of cleanupCallbacks) {
     try {
@@ -3277,16 +3852,24 @@ window.TurnMetricsUI = {
   applyPanelLanguage,
   toggleCollapsedSection,
   getCollapsedSections,
+  setValueDisplayMode,
+  getValueDisplayMode,
+  neutralizeCsvFormula,
+  escapeCsvCell,
+  buildHistoryCsv,
+  exportHistoryCsv,
   tweener,
   disposePanel
 }
 
 async function init() {
   collapsedSections = new Set(loadCollapsedSectionsLocal())
+  valueDisplayMode = loadValueDisplayModeLocal()
   const hostLocaleReady = setupLanguageListeners()
   setupThemeListeners()
   setupHeatmapInteractions()
   applyCollapsedSectionsUi()
+  syncValueModeButtons()
 
   if (typeof document.addEventListener === 'function') {
     const onVisChange = () => {
@@ -3466,15 +4049,31 @@ async function init() {
   el('rangeCtrl').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-range]')
     if (!btn) return
-    const nextRange = btn.dataset.range
+    const nextRange = normalizeHistoryRangeUi(btn.dataset.range)
     if (nextRange === activeRange && lastHistory) return
     activeRange = nextRange
     // Optimistically highlight selected range immediately for instant feedback
     for (const b of el('rangeCtrl').querySelectorAll('button')) {
-      b.classList.toggle('on', b.dataset.range === activeRange)
+      b.classList.toggle('on', normalizeHistoryRangeUi(b.dataset.range) === activeRange)
     }
     void loadHistory(false, { animateReveal: true })
   })
+
+  const valueModeCtrlEl = el('valueModeCtrl')
+  if (valueModeCtrlEl) {
+    valueModeCtrlEl.addEventListener('click', (ev) => {
+      const btn = typeof ev.target?.closest === 'function' ? ev.target.closest('button[data-value-mode]') : null
+      if (!btn) return
+      void setValueDisplayMode(btn.dataset.valueMode)
+    })
+  }
+
+  const exportCsvBtnEl = el('exportCsvBtn')
+  if (exportCsvBtnEl) {
+    exportCsvBtnEl.addEventListener('click', () => {
+      void exportHistoryCsv()
+    })
+  }
 
   el('scopeCtrl').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('button[data-scope]')

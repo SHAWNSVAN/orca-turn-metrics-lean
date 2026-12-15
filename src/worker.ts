@@ -15,6 +15,8 @@ import {
   computeCacheHealth
 } from './cache-health.ts'
 import {
+  HISTORY_PER_SOURCE_SESSION_CAP,
+  HISTORY_SCAN_WINDOW_DAYS,
   buildUsageHistory,
   normalizeHistoryRange,
   type KnownProjectInfo,
@@ -51,6 +53,7 @@ import {
   normalizeCollapsedSections,
   normalizeStatusBarPreset,
   normalizeStatusBarSections,
+  normalizeValueDisplayMode,
   serializeStatusBarSections,
   type AgentSource,
   type CacheHealthInfo,
@@ -65,12 +68,14 @@ import {
   type SessionMetrics,
   type StatusBarPreset,
   type TokenScope,
-  type UsageHistoryPayload
+  type UsageHistoryPayload,
+  type ValueDisplayMode
 } from './protocol.ts'
 
 const ITEM_ID = 'metrics'
 const PANEL_ID = 'turn-metrics'
 const COLLAPSED_SECTIONS_STORAGE_KEY = 'ui.collapsedSections'
+const VALUE_DISPLAY_MODE_STORAGE_KEY = 'ui.valueDisplayMode'
 const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 const ACTIVE_LIVE_POLL_MS = 1000
 const HOST_WORKING_MAX_STALE_MS = 120_000
@@ -291,6 +296,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let collapsedWriteChain: Promise<void> = Promise.resolve()
   let pendingCollapsedWrites = 0
   let collapsedEpoch = 0
+  let valueDisplayMode: ValueDisplayMode = 'api-value'
+  let valueDisplayModeLoaded = false
+  let valueDisplayWriteChain: Promise<void> = Promise.resolve()
+  let pendingValueDisplayWrites = 0
+  let valueDisplayEpoch = 0
   let pinnedKey: string | null = null
   let lastState: MetricsStatePayload | null = null
   let historyCache: { fetchedAt: number; sessions: SessionMetrics[] } | null = null
@@ -379,7 +389,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       return false
     }
   }
-  const initialStorageReady = syncCollapsedSections()
+  const syncValueDisplayMode = async (): Promise<boolean> => {
+    if (stopped) return false
+    if (!orca.storage || typeof orca.storage.get !== 'function') {
+      valueDisplayModeLoaded = true
+      return false
+    }
+    const myEpoch = ++valueDisplayEpoch
+    try {
+      const stored = await orca.storage.get(VALUE_DISPLAY_MODE_STORAGE_KEY)
+      if (stopped || myEpoch !== valueDisplayEpoch) return false
+      valueDisplayMode = normalizeValueDisplayMode(stored)
+      valueDisplayModeLoaded = true
+      return true
+    } catch {
+      return false
+    }
+  }
+  const initialStorageReady = Promise.all([syncCollapsedSections(), syncValueDisplayMode()])
 
   const buildPriorityLookupSpec = (params: {
     pinnedKey: string | null
@@ -912,7 +939,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.config.clickOpenMode,
       state.focusedWorkspace?.name,
       state.resolvedLanguage,
-      state.cacheHealth
+      state.cacheHealth,
+      state.valueDisplayMode === 'tokens-only'
     )
     const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
@@ -981,6 +1009,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       nextState.collapsedSections = [...collapsedSections]
     } else {
       delete nextState.collapsedSections
+    }
+    if (valueDisplayModeLoaded) {
+      nextState.valueDisplayMode = valueDisplayMode
+    } else {
+      delete nextState.valueDisplayMode
     }
     lastState = nextState
     pushStatusBar(nextState)
@@ -1117,6 +1150,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           cacheHealth,
           sessions: displaySessions,
           ...(collapsedSectionsLoaded ? { collapsedSections: [...collapsedSections] } : {}),
+          ...(valueDisplayModeLoaded ? { valueDisplayMode } : {}),
           statusBarText,
           statusBarTone
         }
@@ -1212,14 +1246,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   ): Promise<UsageHistoryPayload> => {
     const now = Date.now()
     if (force || !historyCache || now - historyCache.fetchedAt > 60_000) {
-      const scanned = collectAllSessions(config, homeDir, 400, [], 366 * 86_400_000)
+      const scanned = collectAllSessions(
+        config,
+        homeDir,
+        HISTORY_PER_SOURCE_SESSION_CAP,
+        [],
+        (HISTORY_SCAN_WINDOW_DAYS + 1) * 86_400_000
+      )
       historyCache = { fetchedAt: now, sessions: scanned }
     }
     const merged = lastState?.sessions?.length
       ? [...historyCache.sessions, ...lastState.sessions]
       : historyCache.sessions
     const catalog = await loadProjectCatalog()
-    return buildUsageHistory(merged, range, now, catalog)
+    return buildUsageHistory(merged, range, now, catalog, {
+      scanWindowDays: HISTORY_SCAN_WINDOW_DAYS,
+      perSourceSessionCap: HISTORY_PER_SOURCE_SESSION_CAP
+    })
   }
 
   const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
@@ -1564,6 +1607,40 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
         return task
       }
+      case 'setValueDisplayMode': {
+        const nextMode = normalizeValueDisplayMode(rec.mode)
+        pendingValueDisplayWrites++
+        const run = async (): Promise<MetricsStatePayload> => {
+          try {
+            if (stopped) throw new Error('Plugin deactivated')
+            await Promise.all([initialSettingsReady, initialStorageReady])
+            if (stopped) throw new Error('Plugin deactivated')
+            if (orca.storage && typeof orca.storage.set === 'function') {
+              try {
+                await orca.storage.set(VALUE_DISPLAY_MODE_STORAGE_KEY, nextMode)
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err)
+                orca.log(`[storage] failed to persist valueDisplayMode: ${msg}`)
+                throw err
+              }
+            }
+            if (stopped) throw new Error('Plugin deactivated')
+            valueDisplayEpoch++
+            valueDisplayMode = nextMode
+            valueDisplayModeLoaded = true
+            const latest = applyConfigToLastState() || (await refresh())
+            return cleanJson(latest)
+          } finally {
+            pendingValueDisplayWrites = Math.max(0, pendingValueDisplayWrites - 1)
+          }
+        }
+        const task = valueDisplayWriteChain.then(run, run)
+        valueDisplayWriteChain = task.then(
+          () => undefined,
+          () => undefined
+        )
+        return task
+      }
       case 'togglePopover':
         return popover.toggle()
       case 'panelPong': {
@@ -1636,6 +1713,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     'setCacheExpiryWarningEnabled',
     'setCacheExpiryConfig',
     'setCollapsedSections',
+    'setValueDisplayMode',
     'togglePopover',
     'panelPong',
     'reportHostTheme',
@@ -1723,28 +1801,54 @@ export default function activate(orca: OrcaWorkerApi): void {
   if (orca.storage && typeof orca.storage.onDidChange === 'function') {
     subs.push(
       orca.storage.onDidChange((change) => {
-        if (change?.key !== COLLAPSED_SECTIONS_STORAGE_KEY) return
-        const runSync = () =>
-          syncCollapsedSections().then((applied) => {
-            if (!applied || stopped) return
-            applyConfigToLastState()
-          })
-        if (pendingCollapsedWrites > 0) {
-          const waitAndSync = (): void => {
-            void collapsedWriteChain
-              .catch(() => undefined)
-              .then(() => {
-                if (stopped) return
-                if (pendingCollapsedWrites > 0) {
-                  waitAndSync()
-                  return
-                }
-                return runSync()
-              })
+        if (change?.key === COLLAPSED_SECTIONS_STORAGE_KEY) {
+          const runSync = () =>
+            syncCollapsedSections().then((applied) => {
+              if (!applied || stopped) return
+              applyConfigToLastState()
+            })
+          if (pendingCollapsedWrites > 0) {
+            const waitAndSync = (): void => {
+              void collapsedWriteChain
+                .catch(() => undefined)
+                .then(() => {
+                  if (stopped) return
+                  if (pendingCollapsedWrites > 0) {
+                    waitAndSync()
+                    return
+                  }
+                  return runSync()
+                })
+            }
+            waitAndSync()
+          } else {
+            void runSync()
           }
-          waitAndSync()
-        } else {
-          void runSync()
+          return
+        }
+        if (change?.key === VALUE_DISPLAY_MODE_STORAGE_KEY) {
+          const runSync = () =>
+            syncValueDisplayMode().then((applied) => {
+              if (!applied || stopped) return
+              applyConfigToLastState()
+            })
+          if (pendingValueDisplayWrites > 0) {
+            const waitAndSync = (): void => {
+              void valueDisplayWriteChain
+                .catch(() => undefined)
+                .then(() => {
+                  if (stopped) return
+                  if (pendingValueDisplayWrites > 0) {
+                    waitAndSync()
+                    return
+                  }
+                  return runSync()
+                })
+            }
+            waitAndSync()
+          } else {
+            void runSync()
+          }
         }
       })
     )

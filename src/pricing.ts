@@ -1,3 +1,5 @@
+import type { PricingCoverage } from './protocol.ts'
+
 export interface ModelPricePerM {
   input: number
   cached: number
@@ -30,6 +32,36 @@ export function lookupModelPrice(model: string | undefined): ModelPricePerM | nu
   if (!model) return null
   const matched = MODEL_PRICING.find((p) => p.pattern.test(model))
   return matched ? matched.price : null
+}
+
+export function hasPublicModelRate(model: string | undefined): boolean {
+  return lookupModelPrice(model) !== null
+}
+
+export function computePricingCoverage(
+  pricedTokens: number,
+  unpricedTokens: number,
+  unpricedModelCount: number
+): PricingCoverage {
+  const priced = Math.max(0, Number.isFinite(pricedTokens) ? pricedTokens : 0)
+  const unpriced = Math.max(0, Number.isFinite(unpricedTokens) ? unpricedTokens : 0)
+  const total = priced + unpriced
+  let coveragePct = 0
+  if (total > 0) {
+    if (unpriced === 0) {
+      coveragePct = 100
+    } else if (priced === 0) {
+      coveragePct = 0
+    } else {
+      coveragePct = Math.min(99, Math.max(1, Math.round((priced / total) * 100)))
+    }
+  }
+  return {
+    pricedTokens: priced,
+    unpricedTokens: unpriced,
+    unpricedModelCount: Math.max(0, Math.round(unpricedModelCount)),
+    coveragePct
+  }
 }
 
 export function estimateCostUsd(

@@ -89,17 +89,32 @@
       subProjects: '项目',
       subModels: '模型',
       historyLoading: '统计中…',
-      rangeAll: '全部',
+      rangeAll: '近 365 天',
       range90d: '90天',
       range30d: '30天',
       range7d: '7天',
+      valueModeCtrlAria: '金额显示模式',
+      valueModeApi: 'API 估值',
+      valueModeTokens: '仅看 Token',
+      valueModeApiTitle: '同时展示实测 Token 与按公开费率估算的 API 价值',
+      valueModeTokensTitle: '仅看实测 Token（隐藏费用估值，适合订阅或额度用户）',
+      exportCsvBtn: '导出 CSV',
+      exportCsvTitle: '导出当前时间范围的同口径 CSV 数据',
+      exportCsvSaved: '已导出 CSV',
+      exportCsvFailed: '导出 CSV 失败',
+      exportCsvNoData: '暂无可导出数据',
+      noPublicRates: '暂无公开单价',
+      unpricedModel: '无公开单价',
+      unpricedModelCard: '— 无公开单价',
+      noPublicRatesTitle: '所选范围内模型暂无公开 API 单价，显示为 — 而非 $0.00。',
+      fullPricingCoverageTitle: '所选范围内全部用量均已匹配公开 API 单价（按公开费率估算，非账单实付）。',
       kpiSessions: '会话',
       kpiTurns: '消息',
       kpiTotalTokens: '总 Token',
       kpiActiveDays: '活跃天数',
       kpiCurrentStreak: '当前连续',
       kpiLongestStreak: '最长连续',
-      kpiCost: '估算费用',
+      kpiCost: 'API 估值',
       kpiCacheSaved: '缓存命中节省',
       kpiOutput: '输出 Token',
       kpiCachePct: '缓存',
@@ -119,7 +134,7 @@
       cardTotal: '总计',
       cardOutput: '输出',
       cardCache: '缓存',
-      cardCost: '费用',
+      cardCost: '估值',
       cardTopModel: '主力',
       scopeSession: '会话累计',
       scopeTurn: '最近回合',
@@ -234,17 +249,32 @@
       subProjects: 'Projects',
       subModels: 'Models',
       historyLoading: 'Loading…',
-      rangeAll: 'All',
+      rangeAll: '365d',
       range90d: '90d',
       range30d: '30d',
       range7d: '7d',
+      valueModeCtrlAria: 'Value display mode',
+      valueModeApi: 'Est. API Value',
+      valueModeTokens: 'Tokens Only',
+      valueModeApiTitle: 'Show measured tokens alongside estimated public API value',
+      valueModeTokensTitle: 'Show measured tokens only (hide estimated API cost)',
+      exportCsvBtn: 'Export CSV',
+      exportCsvTitle: 'Export reconciled CSV for the selected range',
+      exportCsvSaved: 'Exported CSV',
+      exportCsvFailed: 'CSV export failed',
+      exportCsvNoData: 'No data to export',
+      noPublicRates: 'No public rates',
+      unpricedModel: 'Unpriced',
+      unpricedModelCard: '— Unpriced',
+      noPublicRatesTitle: 'No public API rates are available for the models in this range (shown as — rather than $0.00).',
+      fullPricingCoverageTitle: '100% of tokens in this range matched public API rates (estimate only, not billed spend).',
       kpiSessions: 'Sessions',
       kpiTurns: 'Turns',
       kpiTotalTokens: 'Total Tokens',
       kpiActiveDays: 'Active Days',
       kpiCurrentStreak: 'Current Streak',
       kpiLongestStreak: 'Longest Streak',
-      kpiCost: 'Est. Cost',
+      kpiCost: 'Est. API Value',
       kpiCacheSaved: 'Cache Saved',
       kpiOutput: 'Output Tokens',
       kpiCachePct: 'Cache Hit',
@@ -264,7 +294,7 @@
       cardTotal: 'Total',
       cardOutput: 'Output',
       cardCache: 'Cache',
-      cardCost: 'Cost',
+      cardCost: 'Est. Value',
       cardTopModel: 'Top',
       scopeSession: 'Session',
       scopeTurn: 'Last Turn',
@@ -390,8 +420,48 @@
           ? '近 30 天'
           : range === '90d'
             ? '近 90 天'
-            : '最近'
+            : '近 365 天'
     return `${rangeLabel}共使用 ${tokensStr} Token，活跃 ${d} 天。`
+  }
+
+  function formatHistoryScopeNote(days, cap, lang) {
+    const d = Math.max(1, Math.round(Number(days) || 365))
+    const c = Math.max(1, Math.round(Number(cap) || 400))
+    if (lang === 'en') {
+      return `Scope: last ${d} days, up to ${c} recent sessions per Agent source.`
+    }
+    return `统计口径：近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
+  }
+
+  function formatUnattributedNotice(tokensStr, sessions, lang) {
+    const s = Math.max(1, Math.round(Number(sessions) || 1))
+    if (lang === 'en') {
+      return `Excluded ${tokensStr} unattributed tokens (${s} ${plural(s, 'session', 'sessions')} missing turn dates or session-only totals).`
+    }
+    return `另有 ${tokensStr} Token 无法按日期归属，已单独排除（来自 ${s} 个缺少回合时间或仅含汇总值的会话）。`
+  }
+
+  function formatPricingCoverageSub(coveragePct, unpricedModelCount, lang) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    if (lang === 'en') {
+      return `${pct}% priced · ${cnt} unpriced ${plural(cnt, 'model', 'models')}`
+    }
+    return `覆盖 ${pct}% 用量 · ${cnt} 个模型无单价`
+  }
+
+  function formatPricingCoverageTitle(coveragePct, pricedStr, totalStr, unpricedModelCount, lang) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    if (lang === 'en') {
+      return `Estimated API value covers ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no public rates.`
+    }
+    return `当前 API 估值仅覆盖 ${pct}% 用量（${pricedStr} / ${totalStr} tokens），另有 ${cnt} 个模型暂无公开单价。`
+  }
+
+  function formatProjectPartialCoverage(coveragePct, lang) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    return lang === 'en' ? `(${pct}% priced)` : `（覆盖 ${pct}%）`
   }
 
   function formatHeatmapDayTip(day, tokensStr, lang) {
@@ -714,6 +784,11 @@
     formatSessionsTurns,
     formatStreakDays,
     formatHeatmapSummary,
+    formatHistoryScopeNote,
+    formatUnattributedNotice,
+    formatPricingCoverageSub,
+    formatPricingCoverageTitle,
+    formatProjectPartialCoverage,
     formatHeatmapDayTip,
     formatHeatmapDayTitle,
     formatOtherBucket,

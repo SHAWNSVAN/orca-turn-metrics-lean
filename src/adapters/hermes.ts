@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
-import type { SessionMetrics } from '../protocol.ts'
+import { toLocalDateKey, type SessionMetrics } from '../protocol.ts'
 import {
   DirectoryDiscoveryCache,
   IncrementalJsonlCache,
@@ -762,6 +762,25 @@ export function scanHermesDb(
       }
 
       const hasMeasuredContext = msgSteps.length > 0
+      let unattributableSteps = false
+      if (!hasMeasuredContext && steps.length > 0) {
+        // Session-level aggregate without per-message token breakdown is only attributable to
+        // a real day/model if every recorded timestamp falls on one local date and at most one model.
+        const recordedDates = new Set<string>()
+        for (const tsVal of [startedAt, endedAt, lastActivityAt, updatedAtRaw]) {
+          if (tsVal > 0) recordedDates.add(toLocalDateKey(tsVal))
+        }
+        const recordedModels = new Set<string>()
+        if (model) recordedModels.add(model.toLowerCase())
+        for (const ft of fallbackTurns) {
+          if (ft.startedAt > 0) recordedDates.add(toLocalDateKey(ft.startedAt))
+          if (ft.endedAt > 0) recordedDates.add(toLocalDateKey(ft.endedAt))
+          if (ft.model) recordedModels.add(ft.model.toLowerCase())
+        }
+        if (recordedDates.size !== 1 || recordedModels.size > 1) {
+          unattributableSteps = true
+        }
+      }
       const boundContextWindow =
         hasMeasuredContext &&
         contextWindowTokens !== undefined &&
@@ -783,7 +802,8 @@ export function scanHermesDb(
         turnCount: effectiveTurnCount,
         steps,
         skipCacheExpiryDetection: usedSyntheticWeights || !hasMeasuredContext,
-        extraSessionTotals
+        extraSessionTotals,
+        unattributableSteps
       })
       if (built) {
         out.push(built)
@@ -968,9 +988,6 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
   feedLine: feedHermesJsonlLine,
   buildResult: (state, _filePath, mtimeMs) => {
     const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
-    const resolvedSteps = state.steps.map((s) =>
-      s.endedAt ? s : { ...s, endedAt: latestUpdated }
-    )
     const boundContextWindow =
       state.contextWindowTokens !== undefined &&
       (!state.contextWindowModel ||
@@ -989,7 +1006,7 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
       updatedAt: latestUpdated,
       running: Date.now() - latestUpdated < 10_000,
       turnCount: state.turnCount,
-      steps: resolvedSteps
+      steps: state.steps
     })
   },
   refreshHit: (session) =>
@@ -1063,13 +1080,22 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
 
   const hasMeasuredContext = state.steps.length > 0
   const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
+  let unattributableSteps = false
   if (state.steps.length === 0) {
     const docUsage = extractUsageFields(parseJsonObj(doc.usage) || parseJsonObj(doc.token_usage) || doc)
     if (docUsage.hasBreakdown) {
+      const docEndedTs = parseIsoMs(doc.ended_at || doc.updated_at)
+      const recordedDates = new Set<string>()
+      for (const tsVal of [state.prevTriggerTs, state.maxMsgTs, docEndedTs]) {
+        if (tsVal > 0) recordedDates.add(toLocalDateKey(tsVal))
+      }
+      if (recordedDates.size !== 1) {
+        unattributableSteps = true
+      }
       state.steps.push({
         turnIndex: Math.max(1, state.turnCount),
-        startedAt: state.prevTriggerTs || latestUpdated,
-        endedAt: latestUpdated || mtimeMs,
+        startedAt: state.prevTriggerTs || docEndedTs || 0,
+        endedAt: docEndedTs || state.maxMsgTs || state.prevTriggerTs || 0,
         model: state.model,
         input: docUsage.input,
         cached: docUsage.cached,
@@ -1090,7 +1116,6 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
       state.contextWindowModel.toLowerCase() === state.model.toLowerCase())
       ? state.contextWindowTokens
       : undefined
-  const resolvedSteps = state.steps.map((s) => (s.endedAt ? s : { ...s, endedAt: latestUpdated }))
   const session = buildSessionMetrics({
     source: 'hermes',
     sessionId: state.sessionId,
@@ -1101,10 +1126,11 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     contextWindowTokens: boundContextWindow,
     hasMeasuredContext,
     skipCacheExpiryDetection: !hasMeasuredContext,
+    unattributableSteps,
     updatedAt: latestUpdated,
     running: Date.now() - latestUpdated < 10_000,
     turnCount: state.turnCount,
-    steps: resolvedSteps
+    steps: state.steps
   })
 
   hermesJsonCache.set(filePath, { sig, session })

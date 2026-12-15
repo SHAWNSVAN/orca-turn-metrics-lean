@@ -6,10 +6,13 @@ import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import {
   calcCachePct,
   normalizeModelName,
+  toLocalDateKey,
   type AgentSource,
   type ContextSnapshot,
   type SessionMetrics,
-  type TurnMetric
+  type TurnMetric,
+  type UnattributedUsage,
+  type UsageBucket
 } from '../protocol.ts'
 
 export { normalizeModelName }
@@ -1584,6 +1587,8 @@ export function buildSessionMetrics(params: {
   hasMeasuredContext?: boolean
   /** Session-level residual tokens reported without per-turn attribution (added only to totals, never fabricating steps or altering latestContext). */
   extraSessionTotals?: ExtraSessionTotals
+  /** True when synthetic/aggregate steps cannot be reliably attributed to a single real date and model. */
+  unattributableSteps?: boolean
 }): SessionMetrics | null {
   const { steps } = params
   if (!steps.length && params.turnCount <= 0) return null
@@ -1612,6 +1617,10 @@ export function buildSessionMetrics(params: {
 
   const turns: TurnMetric[] = []
   const sortedTurnNums = [...byTurn.keys()].sort((a, b) => a - b)
+  const turnTimingByIndex = new Map<
+    number,
+    { ttftMs: number | null; timedOut: number; timedGenMs: number }
+  >()
   let sessionTimedOut = 0
   let sessionTimedGenMs = 0
 
@@ -1696,6 +1705,11 @@ export function buildSessionMetrics(params: {
       sessionTimedOut += timedOut
       sessionTimedGenMs += timedGenMs
     }
+    turnTimingByIndex.set(tidx, {
+      ttftMs: firstTtft,
+      timedOut: tps != null ? timedOut : 0,
+      timedGenMs: tps != null ? timedGenMs : 0
+    })
     turns.push({
       turnIndex: tidx,
       startedAt,
@@ -1754,12 +1768,144 @@ export function buildSessionMetrics(params: {
   const effectiveTurnCount = Math.max(params.turnCount, turns.length)
 
   const extra = params.extraSessionTotals
-  const finalIn = totIn + Math.max(0, Number(extra?.input || 0))
-  const finalCached = totCached + Math.max(0, Number(extra?.cached || 0))
-  const finalWrite = totWrite + Math.max(0, Number(extra?.cacheWrite || 0))
-  const finalOut = totOut + Math.max(0, Number(extra?.output || 0))
+  const extraIn = Math.max(0, Number(extra?.input || 0))
+  const extraCached = Math.max(0, Number(extra?.cached || 0))
+  const extraWrite = Math.max(0, Number(extra?.cacheWrite || 0))
+  const extraOut = Math.max(0, Number(extra?.output || 0))
   const extraReas = Math.max(0, Number(extra?.reasoning || 0))
+
+  const finalIn = totIn + extraIn
+  const finalCached = totCached + extraCached
+  const finalWrite = totWrite + extraWrite
+  const finalOut = totOut + extraOut
   const finalTotReas = extraReas > 0 ? Math.min(finalOut, totReas + extraReas) : totReas
+
+  // Aggregate ALL per-call / per-turn usage into compact (localDate, model) buckets BEFORE
+  // truncating `turns` to 30 so multi-day, multi-model, and >30-turn sessions aggregate accurately.
+  const bucketMap = new Map<string, UsageBucket>()
+  const unattr: UnattributedUsage = {
+    input: 0,
+    cached: 0,
+    cacheWrite: 0,
+    output: 0,
+    reasoning: 0,
+    totalTokens: 0,
+    turns: 0
+  }
+
+  const upsertBucket = (date: string, model: string | undefined): UsageBucket => {
+    const cleanModel = normalizeModelName(model)
+    const key = `${date}\0${cleanModel || ''}`
+    let bucket = bucketMap.get(key)
+    if (!bucket) {
+      bucket = {
+        date,
+        ...(cleanModel ? { model: cleanModel } : {}),
+        input: 0,
+        cached: 0,
+        cacheWrite: 0,
+        output: 0,
+        reasoning: 0,
+        totalTokens: 0,
+        turns: 0,
+        calls: 0
+      }
+      bucketMap.set(key, bucket)
+    }
+    return bucket
+  }
+
+  if (params.unattributableSteps) {
+    unattr.input = finalIn
+    unattr.cached = finalCached
+    unattr.cacheWrite = finalWrite
+    unattr.output = finalOut
+    unattr.reasoning = finalTotReas
+    unattr.totalTokens = finalIn + finalCached + finalWrite + finalOut
+    unattr.turns = effectiveTurnCount
+  } else {
+    // Determine each turn's primary dated bucket (last dated step of that turn) so turn counts
+    // and turn-level timing attach once without double-counting multi-call turns.
+    const turnPrimaryKey = new Map<number, { date: string; model?: string }>()
+    for (const tidx of sortedTurnNums) {
+      const grp = byTurn.get(tidx) || []
+      let chosenDate = ''
+      let chosenModel: string | undefined
+      for (const s of grp) {
+        const sTs = s.endedAt > 0 ? s.endedAt : s.startedAt > 0 ? s.startedAt : 0
+        if (sTs > 0) {
+          chosenDate = toLocalDateKey(sTs)
+          chosenModel = s.model || params.model
+        }
+      }
+      if (chosenDate) {
+        turnPrimaryKey.set(tidx, { date: chosenDate, model: chosenModel })
+      } else {
+        unattr.turns += 1
+      }
+    }
+
+    for (const st of steps) {
+      const sIn = Math.max(0, st.input)
+      const sCached = Math.max(0, st.cached)
+      const sWrite = Math.max(0, st.cacheWrite)
+      const sOut = Math.max(0, st.output)
+      const sReas = Math.max(0, st.reasoning)
+      const sTot = sIn + sCached + sWrite + sOut
+      const sTs = st.endedAt > 0 ? st.endedAt : st.startedAt > 0 ? st.startedAt : 0
+      if (sTs <= 0) {
+        unattr.input += sIn
+        unattr.cached += sCached
+        unattr.cacheWrite += sWrite
+        unattr.output += sOut
+        unattr.reasoning += sReas
+        unattr.totalTokens += sTot
+        continue
+      }
+      const date = toLocalDateKey(sTs)
+      const stepModel = st.model || params.model
+      const b = upsertBucket(date, stepModel)
+      b.input += sIn
+      b.cached += sCached
+      b.cacheWrite += sWrite
+      b.output += sOut
+      b.reasoning += sReas
+      b.totalTokens += sTot
+      b.calls += 1
+    }
+
+    for (const [tidx, target] of turnPrimaryKey.entries()) {
+      const b = upsertBucket(target.date, target.model)
+      b.turns += 1
+      const timing = turnTimingByIndex.get(tidx)
+      if (timing) {
+        if (timing.ttftMs != null && Number.isFinite(timing.ttftMs) && timing.ttftMs >= 0) {
+          b.ttftSumMs = (b.ttftSumMs || 0) + timing.ttftMs
+          b.ttftCount = (b.ttftCount || 0) + 1
+        }
+        if (timing.timedOut > 0 && timing.timedGenMs > 0) {
+          b.timedOut = (b.timedOut || 0) + timing.timedOut
+          b.timedGenMs = (b.timedGenMs || 0) + timing.timedGenMs
+        }
+      }
+    }
+
+    const extraTot = extraIn + extraCached + extraWrite + extraOut
+    if (extraTot > 0) {
+      unattr.input += extraIn
+      unattr.cached += extraCached
+      unattr.cacheWrite += extraWrite
+      unattr.output += extraOut
+      unattr.reasoning += Math.min(extraOut, extraReas)
+      unattr.totalTokens += extraTot
+    }
+  }
+
+  const usageBuckets = [...bucketMap.values()].sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1
+    return (a.model || '').localeCompare(b.model || '')
+  })
+  const hasUnattributed = unattr.totalTokens > 0
 
   const loggedContextWindow =
     params.hasMeasuredContext === false
@@ -1801,6 +1947,8 @@ export function buildSessionMetrics(params: {
     avgTps: avgTps && Number.isFinite(avgTps) ? avgTps : null,
     avgTtftMs: avgTtftMs && Number.isFinite(avgTtftMs) ? avgTtftMs : null,
     turns: turnsNewestFirst,
+    usageBuckets,
+    ...(hasUnattributed ? { unattributedUsage: unattr } : {}),
     ...(loggedContextWindow !== undefined ? { contextWindowTokens: loggedContextWindow } : {}),
     ...(params.hasMeasuredContext === false ? { hasMeasuredContext: false } : {})
   }

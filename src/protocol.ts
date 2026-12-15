@@ -126,7 +126,21 @@ export type LanguagePreference = 'auto' | 'zh' | 'en'
 
 export type ResolvedLanguage = 'zh' | 'en'
 
-export type HistoryRange = 'all' | '90d' | '30d' | '7d'
+export type HistoryRange = '365d' | '90d' | '30d' | '7d'
+
+export type ValueDisplayMode = 'api-value' | 'tokens-only'
+
+export function normalizeValueDisplayMode(v: unknown): ValueDisplayMode {
+  return v === 'tokens-only' ? 'tokens-only' : 'api-value'
+}
+
+export function toLocalDateKey(ts: number): string {
+  const d = new Date(ts)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
 
 export type ClickOpenMode = 'sidebar' | 'popover'
 
@@ -233,6 +247,45 @@ export interface ContextSnapshot {
   cachePct: number
 }
 
+export interface UsageBucket {
+  /** Local calendar date YYYY-MM-DD. */
+  date: string
+  /** Normalized model name (omitted when unknown). */
+  model?: string
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  totalTokens: number
+  /** Turns primarily attributed to this date+model bucket (sum across buckets equals dated turns). */
+  turns: number
+  /** Raw model calls contributing to this bucket. */
+  calls: number
+  /** Timing sums for accurate range-filtered TTFT & tok/s aggregation. */
+  ttftSumMs?: number
+  ttftCount?: number
+  timedOut?: number
+  timedGenMs?: number
+}
+
+export interface UnattributedUsage {
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  totalTokens: number
+  turns: number
+}
+
+export interface PricingCoverage {
+  pricedTokens: number
+  unpricedTokens: number
+  unpricedModelCount: number
+  coveragePct: number
+}
+
 export interface SessionMetrics {
   key: string
   source: AgentSource
@@ -255,6 +308,10 @@ export interface SessionMetrics {
   avgTtftMs: number | null
   /** Recent turns (newest first, up to 30). */
   turns: TurnMetric[]
+  /** Compact pre-truncation per-date/per-model usage buckets across the full session. */
+  usageBuckets?: UsageBucket[]
+  /** Residual tokens that could not be attributed to a real dated turn (never dumped onto last day). */
+  unattributedUsage?: UnattributedUsage
   /** Optional source-specific alternate session IDs (e.g. pi header UUID alongside filename stem). */
   sessionIdAliases?: string[]
   /** Explicitly logged model context window limit (tokens), ONLY when reported in session logs; never guessed. */
@@ -305,16 +362,26 @@ export interface MetricsStatePayload {
   sessions: SessionMetrics[]
   /** Persisted collapsed section IDs in Live Session view (stored via plugin storage:own). */
   collapsedSections?: CollapsibleSectionId[]
+  /** Persisted Usage History & Live cost display mode (stored via plugin storage:own). */
+  valueDisplayMode?: ValueDisplayMode
   statusBarText: string
   statusBarTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 }
 
 export interface DailyHeatmapCell {
   date: string
-  totalTokens: number
+  inputTokens: number
   cachedTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  totalTokens: number
+  cachePct: number
   sessions: number
   turns: number
+  models: string[]
+  estimatedCostUsd: number | null
+  pricingCoverage: PricingCoverage
   level: 0 | 1 | 2 | 3 | 4
 }
 
@@ -333,6 +400,8 @@ export interface ModelUsageSummary {
   avgTtftMs: number | null
   avgTps: number | null
   estimatedCostUsd: number | null
+  hasPublicRate: boolean
+  pricingCoverage: PricingCoverage
   sharePct: number
 }
 
@@ -364,12 +433,15 @@ export interface ProjectUsageSummary {
   avgTtftMs: number | null
   avgTps: number | null
   estimatedCostUsd: number | null
+  pricingCoverage: PricingCoverage
   sharePct: number
 }
 
 export interface UsageHistoryPayload {
   generatedAt: number
   range: HistoryRange
+  scanWindowDays: number
+  perSourceSessionCap: number
   sessionCount: number
   turnCount: number
   totalTokens: number
@@ -384,6 +456,9 @@ export interface UsageHistoryPayload {
   currentStreakDays: number
   longestStreakDays: number
   estimatedCostUsd: number | null
+  pricingCoverage: PricingCoverage
+  unattributedTokens: number
+  unattributedSessions: number
   heatmapDays: DailyHeatmapCell[]
   models: ModelUsageSummary[]
   agents: AgentUsageSummary[]

@@ -88,10 +88,28 @@
             <span class="muted history-loading" id="historyLoading" style="display:none"><span class="loading-dot" aria-hidden="true"></span><span data-i18n="historyLoading">Loading…</span></span>
           </div>
           <div class="seg-ctrl" id="rangeCtrl">
-            <button data-range="all" data-i18n="rangeAll" class="on">All</button>
+            <button data-range="365d" data-i18n="rangeAll" class="on">365d</button>
             <button data-range="90d" data-i18n="range90d">90d</button>
             <button data-range="30d" data-i18n="range30d">30d</button>
             <button data-range="7d" data-i18n="range7d">7d</button>
+          </div>
+        </div>
+
+        <div class="history-tools">
+          <div class="seg-ctrl value-mode-ctrl" id="valueModeCtrl" role="group" aria-label="Value display mode">
+            <button type="button" data-value-mode="api-value" data-i18n="valueModeApi" class="on">Est. API Value</button>
+            <button type="button" data-value-mode="tokens-only" data-i18n="valueModeTokens">Tokens Only</button>
+          </div>
+          <div class="history-export-wrap">
+            <span class="export-feedback" id="exportFeedback" role="status" aria-live="polite" style="display:none"></span>
+            <button type="button" class="btn-icon export-csv-btn" id="exportCsvBtn" title="Export reconciled CSV for the current range">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 2.5v7.5"/>
+                <path d="M5 7.5 8 10.5l3-3"/>
+                <path d="M2.5 12.5h11"/>
+              </svg>
+              <span data-i18n="exportCsvBtn">Export CSV</span>
+            </button>
           </div>
         </div>
 
@@ -122,9 +140,10 @@
               <span class="k" data-i18n="kpiLongestStreak">Longest Streak</span>
               <span class="v" id="hMaxStreak">0d</span>
             </div>
-            <div class="kpi">
-              <span class="k" data-i18n="kpiCost">Est. Cost</span>
-              <span class="v" id="hCost">-</span>
+            <div class="kpi" id="kpiCostTile">
+              <span class="k" data-i18n="kpiCost">Est. API Value</span>
+              <span class="v" id="hCost">—</span>
+              <span class="kpi-sub muted" id="hCostSub" style="display:none"></span>
             </div>
             <div class="kpi">
               <span class="k" data-i18n="kpiCacheSaved">Cache Saved</span>
@@ -187,6 +206,11 @@
           <div class="model-list" id="modelList">
             <div class="empty muted" data-i18n="emptyModels">No model usage in this range</div>
           </div>
+        </div>
+
+        <div class="history-meta" id="historyMeta">
+          <div class="history-unattr" id="historyUnattrNotice" style="display:none"></div>
+          <div class="history-scope muted" id="historyScopeNote">Scope: last 365 days, up to 400 recent sessions per Agent source.</div>
         </div>
       </section>
     </div>
