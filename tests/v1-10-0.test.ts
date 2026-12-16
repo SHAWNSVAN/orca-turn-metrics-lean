@@ -1702,3 +1702,128 @@ test('v1.10.0 polish #3: Selected-day API estimate & daily model breakdown match
   assert.ok(tipUnpricedEn.includes('No official rate') && !tipUnpricedEn.includes('$0.00'))
   assert.ok(tipUnpricedZh.includes('无官方单价') && !tipUnpricedZh.includes('$0.00'))
 })
+
+test('v1.10.0 review round-2 regression #1: cross-day Copilot shutdown preserves per-model totals for exact Live pricing without fabricating History dates', () => {
+  clearCopilotCache()
+  const tmpHome = makeTempDir('tm-v110-copilot-xday-')
+  try {
+    const now = Date.now()
+    const day1Iso = new Date(now - 2 * 86_400_000).toISOString()
+    const day2Iso = new Date(now - 60_000).toISOString()
+
+    // Test BOTH currentModel='gpt-5.4' AND currentModel='group/nyro-gpt':
+    // both MUST compute exact $0.2875 cost, $0.1125 saved, 50% coverage (and 0 fabricated dates in usageBuckets).
+    for (const currentModel of ['gpt-5.4', 'group/nyro-gpt'] as const) {
+      const sid = `cpl-xday-${currentModel.replace(/[^a-z0-9]/gi, '_')}`
+      const dir = path.join(tmpHome, '.copilot', 'session-state', sid)
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(
+        path.join(dir, 'events.jsonl'),
+        [
+          JSON.stringify({
+            type: 'session.start',
+            timestamp: day1Iso,
+            data: { sessionId: sid, startTime: day1Iso, selectedModel: 'gpt-5.4', context: { cwd: '/proj/xday' } }
+          }),
+          JSON.stringify({ type: 'user.message', timestamp: day1Iso, data: { content: 'Cross-day task' } }),
+          JSON.stringify({
+            type: 'session.shutdown',
+            timestamp: day2Iso,
+            data: {
+              currentModel,
+              accountingSnapshot: { v: 1 },
+              modelMetrics: {
+                'gpt-5.4': {
+                  usage: { inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 50_000, cacheWriteTokens: 0, reasoningTokens: 0 }
+                },
+                'group/nyro-gpt': {
+                  usage: { inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 50_000, cacheWriteTokens: 0, reasoningTokens: 0 }
+                }
+              }
+            }
+          })
+        ].join('\n')
+      )
+    }
+
+    const sessions = scanCopilotSessions(tmpHome, 10)
+    assert.equal(sessions.length, 2)
+    for (const s of sessions) {
+      // Cross-day shutdown aggregate MUST NOT fabricate dates in usageBuckets
+      assert.equal(s.usageBuckets?.length, 0)
+      assert.equal(s.unattributedUsage?.byModel?.length, 2)
+
+      const cost = computeSessionCostSummary(s)!
+      assert.ok(cost)
+      assert.ok(Math.abs((cost.estimatedCostUsd ?? -1) - 0.2875) < 1e-9, `Expected $0.2875 for ${s.sessionId}, got ${cost.estimatedCostUsd}`)
+      assert.ok(Math.abs(cost.savedUsd - 0.1125) < 1e-9, `Expected $0.1125 saved for ${s.sessionId}, got ${cost.savedUsd}`)
+      assert.equal(cost.pricingCoverage.coveragePct, 50, `Expected 50% coverage for ${s.sessionId}`)
+      assert.equal(cost.hasUnpricedModels, true)
+
+      // History stays honest (no fabricated daily buckets)
+      const hist = buildUsageHistory([s], '365d', now)
+      assert.equal(hist.totalTokens, 0)
+      assert.equal(hist.unattributedTokens, 220_000)
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 review round-2 regression #2: <<< >>> stripping applies ONLY to Orca-preamble-attached exact fences (preserves user <<< prompts & Git conflicts)', () => {
+  clearAntigravityCache()
+  const tmpHome = makeTempDir('tm-v110-fence-narrow-')
+  try {
+    const nowIso = new Date().toISOString()
+
+    // 1. Standalone 3-line user prompt wrapped in <<< ... >>> MUST keep human title
+    assert.equal(
+      extractCleanSessionTitle('<<<\nPlease fix timezone handling\n>>>'),
+      'Please fix timezone handling'
+    )
+
+    // 2. Pasted Git conflict marker after an [Orca: ...] preamble MUST NOT be stripped to null
+    const conflictPrompt =
+      '[Orca: active workspace]\n<<<<<<< HEAD\nconst tz = "UTC"\n=======\nconst tz = "Asia/Shanghai"\n>>>>>>> feat/tz'
+    assert.equal(extractCleanSessionTitle(conflictPrompt), '<<<<<<< HEAD')
+
+    // 3. Even after a recognized fenced Orca preamble, Git conflict `<<<<<<< HEAD` is NOT an exact `<<<` fence
+    const conflictAfterOtherChats =
+      '[Orca: your other chats active in the last 48 h.]\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> main'
+    assert.equal(extractCleanSessionTitle(conflictAfterOtherChats), '<<<<<<< HEAD')
+
+    // 4. Real Orca fenced block `[Orca: your other chats...] <<< chat:<uuid> ... >>>` followed by human text still strips cleanly
+    const orcaFenced =
+      '[Orca: your other chats active in the last 48 h, newest first.]\n<<<\nchat:22d54fa1-09e1-416a-8c9f-aae2b415344a  "Home"  2h ago\n>>>\n\nPlease fix timezone handling'
+    assert.equal(extractCleanSessionTitle(orcaFenced), 'Please fix timezone handling')
+
+    // 5. End-to-end Antigravity transcript with standalone <<< prompt keeps the real title (never generic fallback)
+    const dir = path.join(tmpHome, 'brain', 'user-fence-1234', '.system_generated', 'logs')
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'transcript.jsonl')
+    fs.writeFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n<<<\nPlease fix timezone handling\n>>>\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'MODEL_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 300,
+          output_tokens: 100,
+          created_at: nowIso
+        })
+      ].join('\n')
+    )
+    const parsed = parseAntigravityFile(file, Date.now())
+    assert.ok(parsed)
+    assert.equal(parsed.title, 'Please fix timezone handling')
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})

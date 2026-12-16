@@ -288,14 +288,41 @@ export function computeSessionCostSummary(
   }
 
   const fallbackModel = session.model || session.latestTurn?.model
+  const addUnattributed = (u: NonNullable<SessionMetrics['unattributedUsage']>): void => {
+    if (Array.isArray(u.byModel) && u.byModel.length > 0) {
+      let sumIn = 0
+      let sumCached = 0
+      let sumWrite = 0
+      let sumOut = 0
+      for (const m of u.byModel) {
+        const mIn = Math.max(0, Number(m.input || 0))
+        const mCached = Math.max(0, Number(m.cached || 0))
+        const mWrite = Math.max(0, Number(m.cacheWrite || 0))
+        const mOut = Math.max(0, Number(m.output || 0))
+        sumIn += mIn
+        sumCached += mCached
+        sumWrite += mWrite
+        sumOut += mOut
+        addSlice(m.model || fallbackModel, mIn, mCached, mWrite, mOut)
+      }
+      addSlice(
+        fallbackModel,
+        Math.max(0, (u.input || 0) - sumIn),
+        Math.max(0, (u.cached || 0) - sumCached),
+        Math.max(0, (u.cacheWrite || 0) - sumWrite),
+        Math.max(0, (u.output || 0) - sumOut)
+      )
+      return
+    }
+    addSlice(fallbackModel, u.input, u.cached, u.cacheWrite, u.output)
+  }
 
   if (Array.isArray(session.usageBuckets)) {
     for (const b of session.usageBuckets) {
       addSlice(b.model, b.input, b.cached, b.cacheWrite, b.output)
     }
     if (session.unattributedUsage && session.unattributedUsage.totalTokens > 0) {
-      const u = session.unattributedUsage
-      addSlice(fallbackModel, u.input, u.cached, u.cacheWrite, u.output)
+      addUnattributed(session.unattributedUsage)
     }
   } else if (Array.isArray(session.turns) && session.turns.length > 0) {
     let sumIn = 0
@@ -314,8 +341,7 @@ export function computeSessionCostSummary(
       addSlice(t.model || session.model, tIn, tCached, tWrite, tOut)
     }
     if (session.unattributedUsage && session.unattributedUsage.totalTokens > 0) {
-      const u = session.unattributedUsage
-      addSlice(fallbackModel, u.input, u.cached, u.cacheWrite, u.output)
+      addUnattributed(session.unattributedUsage)
     } else if (session.totals) {
       const remIn = Math.max(0, (session.totals.input || 0) - sumIn)
       const remCached = Math.max(0, (session.totals.cached || 0) - sumCached)

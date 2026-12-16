@@ -291,7 +291,22 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
   let steps: RawStep[] = perCallSteps
   let hasMeasuredContext: boolean | undefined
   let extraSessionTotals:
-    | { input: number; cached: number; cacheWrite: number; output: number; reasoning: number; turns?: number }
+    | {
+        input: number
+        cached: number
+        cacheWrite: number
+        output: number
+        reasoning: number
+        turns?: number
+        byModel?: Array<{
+          model: string
+          input: number
+          cached: number
+          cacheWrite: number
+          output: number
+          reasoning: number
+        }>
+      }
     | undefined
 
   if (steps.length === 0 && shutdownByModel.size > 0) {
@@ -329,14 +344,38 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       let cacheWrite = 0
       let output = 0
       let reasoning = 0
-      for (const u of shutdownByModel.values()) {
+      const byModel: Array<{
+        model: string
+        input: number
+        cached: number
+        cacheWrite: number
+        output: number
+        reasoning: number
+      }> = []
+      for (const [mKey, u] of shutdownByModel.entries()) {
         input += u.input
         cached += u.cached
         cacheWrite += u.cacheWrite
         output += u.output
         reasoning += u.reasoning
+        byModel.push({
+          model: mKey,
+          input: u.input,
+          cached: u.cached,
+          cacheWrite: u.cacheWrite,
+          output: u.output,
+          reasoning: u.reasoning
+        })
       }
-      extraSessionTotals = { input, cached, cacheWrite, output, reasoning, turns: Math.max(1, turnCount) }
+      extraSessionTotals = {
+        input,
+        cached,
+        cacheWrite,
+        output,
+        reasoning,
+        turns: Math.max(1, turnCount),
+        byModel
+      }
     }
   }
 

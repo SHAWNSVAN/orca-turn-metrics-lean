@@ -407,6 +407,16 @@ export interface UsageBucket {
   timedGenMs?: number
 }
 
+export interface UnattributedModelUsage {
+  model?: string
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  totalTokens: number
+}
+
 export interface UnattributedUsage {
   input: number
   cached: number
@@ -415,6 +425,8 @@ export interface UnattributedUsage {
   reasoning: number
   totalTokens: number
   turns: number
+  /** Optional per-model breakdown for date-unknown/cross-day aggregates (used for accurate Live pricing). */
+  byModel?: UnattributedModelUsage[]
 }
 
 export interface ModelPricePerM {
