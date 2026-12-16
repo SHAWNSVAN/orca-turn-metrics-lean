@@ -808,7 +808,6 @@ export function scanHermesDb(
         running,
         turnCount: effectiveTurnCount,
         steps,
-        skipCacheExpiryDetection: usedSyntheticWeights || !hasMeasuredContext,
         extraSessionTotals,
         unattributableSteps
       })
@@ -1153,7 +1152,6 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     model: state.model,
     contextWindowTokens: boundContextWindow,
     hasMeasuredContext,
-    skipCacheExpiryDetection: !hasMeasuredContext,
     unattributableSteps,
     updatedAt: latestUpdated,
     running: Date.now() - latestUpdated < 10_000,

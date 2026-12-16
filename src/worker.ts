@@ -1,42 +1,26 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
-import { collectAllSessions } from './adapters/index.ts'
+import { collectAllSessions, getExtraRootScanStats, invalidateExtraRootCache, parseExtraHomeRoots } from './adapters/index.ts'
+import { enrichSessionsWithMagpie, magpieRoutingDirs } from './magpie.ts'
 import {
   defaultHomeDir,
   normFsPath,
   type PriorityLookupSpec
 } from './adapters/common.ts'
 import {
-  DEFAULT_CACHE_TTL_MINUTES,
-  DEFAULT_COMPACT_RECOMMEND_K,
-  computeCacheHealth
-} from './cache-health.ts'
-import {
-  HISTORY_PER_SOURCE_SESSION_CAP,
-  HISTORY_SCAN_WINDOW_DAYS,
-  buildUsageHistory,
-  normalizeHistoryRange,
-  type KnownProjectInfo,
-  type KnownWorkspaceInfo,
-  type ProjectCatalog
-} from './history.ts'
-import {
+  applyHostSessionTitles,
   loadOrcaDomainIndex,
   normalizeNativeIdVariants,
   resolveWorkspaceDomainMatch,
   workspaceLookupKeys
 } from './orca-domain.ts'
 import {
-  buildStatusBarTooltip,
   normalizeLanguage,
   resolveEffectiveHostLocale,
   resolveLanguage
 } from './i18n.ts'
-import { createPopoverController } from './popover.ts'
-import { computeSessionCostSummary } from './pricing.ts'
 import {
   extractFocusedSessionHint,
   matchesScopedSessionIdSet,
@@ -48,39 +32,58 @@ import {
 } from './selection.ts'
 import {
   ALL_COLLAPSIBLE_SECTIONS,
-  DEFAULT_STATUS_BAR_SECTIONS,
-  clampStatusBarText,
-  formatStatusBarText,
   normalizeCollapsedSections,
-  normalizeStatusBarPreset,
-  normalizeStatusBarSections,
-  normalizeValueDisplayMode,
-  serializeStatusBarSections,
   type AgentSource,
-  type CacheHealthInfo,
   type ClickOpenMode,
   type CollapsibleSectionId,
-  type HistoryRange,
   type MetricsStatePayload,
   type PanelTab,
   type PanelTheme,
   type PluginConfig,
   type ResolvedLanguage,
+  type DiagnosticsInfo,
   type SessionMetrics,
-  type StatusBarPreset,
-  type TokenScope,
-  type UsageHistoryPayload,
-  type ValueDisplayMode
+  formatStatusBarText,
+  statusBarTone
 } from './protocol.ts'
 
-const ITEM_ID = 'metrics'
-const PANEL_ID = 'turn-metrics'
+const PANEL_ID = 'turn-metrics-lean'
+const STATUS_BAR_ITEM_ID = 'metrics'
 const COLLAPSED_SECTIONS_STORAGE_KEY = 'ui.collapsedSections'
-const VALUE_DISPLAY_MODE_STORAGE_KEY = 'ui.valueDisplayMode'
-const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 const ACTIVE_LIVE_POLL_MS = 1000
 const HOST_WORKING_MAX_STALE_MS = 120_000
 const HOST_RUNTIME_MAX_STALE_MS = 30_000
+const AGENTS_LIST_BACKOFF_MS = 60_000
+const SETTINGS_RESYNC_MS = 30_000
+
+/**
+ * agents.list failure backoff: when the host rejects the selector
+ * (selector_not_found, e.g. the focused workspace id belongs to another
+ * runtime such as WSL), retrying every 3s poll spams the host log.
+ * Remember failures per workspace and skip each for 60s. v9 kept a single
+ * slot and reset on workspace change, so alternating between two failing
+ * workspaces (or failing -> local success -> back) retried on every
+ * switch and spammed a log line each time; per-workspace entries fix
+ * that. Trade-off: if a runtime recovers, returning to its workspace may
+ * wait out the remainder of its 60s before agents.list is retried.
+ */
+export class AgentsListBackoff {
+  private retryAtByWorkspace = new Map<string, number>()
+  shouldCall(workspaceId: string, now = Date.now()): boolean {
+    const retryAt = this.retryAtByWorkspace.get(workspaceId)
+    return retryAt === undefined || now >= retryAt
+  }
+  recordFailure(workspaceId: string, now = Date.now()): void {
+    this.retryAtByWorkspace.set(workspaceId, now + AGENTS_LIST_BACKOFF_MS)
+    for (const [id, retryAt] of this.retryAtByWorkspace) {
+      if (id !== workspaceId && now >= retryAt) this.retryAtByWorkspace.delete(id)
+    }
+  }
+  recordSuccess(workspaceId?: string): void {
+    if (workspaceId) this.retryAtByWorkspace.delete(workspaceId)
+    else this.retryAtByWorkspace.clear()
+  }
+}
 
 function sameOrcaWorkspace(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false
@@ -103,52 +106,26 @@ export function computePollDelayMs(
 function defaultConfig(): PluginConfig {
   return {
     clickOpenMode: 'sidebar',
-    defaultPanelTab: 'history',
+    defaultPanelTab: 'live',
     popoverAutoClose: true,
-    tokenScope: 'session',
-    statusBarPreset: 'full',
-    statusBarSections: [...DEFAULT_STATUS_BAR_SECTIONS],
     panelTheme: 'auto',
-    language: 'auto',
-    showAgentPrefix: false,
+    language: 'zh',
     pollIntervalSec: 3,
-    enableCacheExpiryWarning: true,
-    cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
-    compactRecommendK: DEFAULT_COMPACT_RECOMMEND_K,
+    extraHomeRoots: '',
+    enableMagpieAttribution: true,
+    magpieRoutingDir: '',
     opencodeDbPath: '',
     piSessionsPath: '',
     hermesStatePath: '',
     dshSessionsPath: '',
     zcodeDbPath: '',
-    enabledSources: {
-      antigravity: true,
-      claude: true,
-      codex: true,
-      opencode: true,
-      gemini: true,
-      pi: true,
-      hermes: true,
-      dsh: true,
-      zcode: true,
-      copilot: true,
-      omp: true,
-      'prime-agent': true,
-      openclaw: true,
-      qoder: true,
-      kimi: true,
-      muse: true,
-      devin: true,
-      jcode: true,
-      droid: true,
-      'qwen-code': true
-    }
+    enabledSources: { codex: true, pi: true }
   }
 }
 
 function cloneConfig(cfg: PluginConfig): PluginConfig {
   return {
     ...cfg,
-    statusBarSections: [...cfg.statusBarSections],
     enabledSources: { ...cfg.enabledSources }
   }
 }
@@ -161,26 +138,18 @@ function getConfigSettingValue(cfg: PluginConfig, key: string): unknown {
       return cfg.defaultPanelTab
     case 'popoverAutoClose':
       return cfg.popoverAutoClose
-    case 'tokenScope':
-      return cfg.tokenScope
-    case 'statusBarPreset':
-      return cfg.statusBarPreset
-    case 'statusBarSections':
-      return serializeStatusBarSections(cfg.statusBarSections)
     case 'panelTheme':
       return cfg.panelTheme
     case 'language':
       return cfg.language
-    case 'showAgentPrefix':
-      return cfg.showAgentPrefix
     case 'pollIntervalSec':
       return cfg.pollIntervalSec
-    case 'enableCacheExpiryWarning':
-      return cfg.enableCacheExpiryWarning
-    case 'cacheTtlMinutes':
-      return cfg.cacheTtlMinutes
-    case 'compactRecommendK':
-      return cfg.compactRecommendK
+    case 'extraHomeRoots':
+      return cfg.extraHomeRoots
+    case 'enableMagpieAttribution':
+      return cfg.enableMagpieAttribution
+    case 'magpieRoutingDir':
+      return cfg.magpieRoutingDir
     default:
       return undefined
   }
@@ -197,35 +166,23 @@ function applySettingKeyToConfig(cfg: PluginConfig, key: string, value: unknown)
     case 'popoverAutoClose':
       cfg.popoverAutoClose = value !== false
       break
-    case 'tokenScope':
-      cfg.tokenScope = normalizeScope(value)
-      break
-    case 'statusBarPreset':
-      cfg.statusBarPreset = normalizeStatusBarPreset(value)
-      break
-    case 'statusBarSections':
-      cfg.statusBarSections = normalizeStatusBarSections(value)
-      break
     case 'panelTheme':
       cfg.panelTheme = normalizeTheme(value)
       break
     case 'language':
       cfg.language = normalizeLanguage(value)
       break
-    case 'showAgentPrefix':
-      cfg.showAgentPrefix = Boolean(value)
-      break
     case 'pollIntervalSec':
       cfg.pollIntervalSec = normalizePollSec(value)
       break
-    case 'enableCacheExpiryWarning':
-      cfg.enableCacheExpiryWarning = value !== false
+    case 'extraHomeRoots':
+      cfg.extraHomeRoots = typeof value === 'string' ? value : ''
       break
-    case 'cacheTtlMinutes':
-      cfg.cacheTtlMinutes = normalizeCacheTtlMinutes(value)
+    case 'enableMagpieAttribution':
+      cfg.enableMagpieAttribution = value !== false
       break
-    case 'compactRecommendK':
-      cfg.compactRecommendK = normalizeCompactRecommendK(value)
+    case 'magpieRoutingDir':
+      cfg.magpieRoutingDir = typeof value === 'string' ? value : ''
       break
   }
 }
@@ -234,55 +191,23 @@ function cleanJson<T>(val: T): T {
   return JSON.parse(JSON.stringify(val)) as T
 }
 
-function normalizeScope(v: unknown): TokenScope {
-  if (v === 'turn' || v === 'context' || v === 'session') return v
-  return 'session'
-}
-
 function normalizeTheme(v: unknown): PanelTheme {
   if (v === 'light' || v === 'dark' || v === 'auto') return v
   return 'auto'
 }
 
 function normalizeClickOpenMode(v: unknown): ClickOpenMode {
-  return v === 'popover' ? 'popover' : 'sidebar'
+  return 'sidebar'
 }
 
 function normalizePanelTab(v: unknown): PanelTab {
-  return v === 'live' ? 'live' : 'history'
+  return 'live'
 }
 
 function normalizePollSec(v: unknown): number {
   const n = Number(v)
   if (!Number.isFinite(n)) return 3
   return Math.min(60, Math.max(2, Math.round(n)))
-}
-
-export function normalizeCacheTtlMinutes(v: unknown): number {
-  if (v == null || (typeof v === 'string' && v.trim() === '')) return DEFAULT_CACHE_TTL_MINUTES
-  const n = Number(v)
-  if (!Number.isFinite(n)) return DEFAULT_CACHE_TTL_MINUTES
-  return Math.min(1440, Math.max(0, Math.round(n)))
-}
-
-export function normalizeCompactRecommendK(v: unknown): number {
-  if (v == null || (typeof v === 'string' && v.trim() === '')) return DEFAULT_COMPACT_RECOMMEND_K
-  const n = Number(v)
-  if (!Number.isFinite(n)) return DEFAULT_COMPACT_RECOMMEND_K
-  return Math.min(2000, Math.max(0, Math.round(n)))
-}
-
-function computeTone(
-  session: SessionMetrics | null,
-  cacheHealth?: CacheHealthInfo | null
-): MetricsStatePayload['statusBarTone'] {
-  if (!session) return 'neutral'
-  if (session.running || session.latestTurn?.live) return 'success'
-  if (cacheHealth?.status === 'cold') return 'warning'
-  const tps = session.latestTurn?.tps
-  if (tps != null && tps >= 100) return 'success'
-  if (Date.now() - session.updatedAt < 120_000) return 'accent'
-  return 'neutral'
 }
 
 function orcaCliCandidates(): string[] {
@@ -312,19 +237,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   let collapsedWriteChain: Promise<void> = Promise.resolve()
   let pendingCollapsedWrites = 0
   let collapsedEpoch = 0
-  let valueDisplayMode: ValueDisplayMode = 'api-value'
-  let valueDisplayModeLoaded = false
-  let valueDisplayWriteChain: Promise<void> = Promise.resolve()
-  let pendingValueDisplayWrites = 0
-  let valueDisplayEpoch = 0
   let pinnedKey: string | null = null
   let lastState: MetricsStatePayload | null = null
-  let historyCache: { fetchedAt: number; sessions: SessionMetrics[] } | null = null
+  const agentsListBackoff = new AgentsListBackoff()
+  let lastSettingsSyncAt = 0
   let cachedOpenTarget: { bin: string; key: string } | null = null
-  let lastBarSig = ''
-  let lastBarErrorLog = ''
   let lastEventWorkspaceId: string | null = null
   let lastEventFocusedHint: FocusedSessionHint | null = null
+  let lastEventFocusedHintAt = 0
   const lastEventSessionByWorkspace = new Map<string, { sessionId: string; source: AgentSource | null }>()
   const pendingPings = new Map<string, () => void>()
   let settingsWriteChain: Promise<void> = Promise.resolve()
@@ -357,44 +277,23 @@ export default function activate(orca: OrcaWorkerApi): void {
         clickOpenMode: normalizeClickOpenMode(s.clickOpenMode),
         defaultPanelTab: normalizePanelTab(s.defaultPanelTab),
         popoverAutoClose: s.popoverAutoClose !== false,
-        tokenScope: normalizeScope(s.tokenScope),
-        statusBarPreset: normalizeStatusBarPreset(s.statusBarPreset),
-        statusBarSections: normalizeStatusBarSections(s.statusBarSections),
         panelTheme: normalizeTheme(s.panelTheme),
         language: normalizeLanguage(s.language),
-        showAgentPrefix: Boolean(s.showAgentPrefix),
         pollIntervalSec: normalizePollSec(s.pollIntervalSec),
-        enableCacheExpiryWarning: s.enableCacheExpiryWarning !== false,
-        cacheTtlMinutes: normalizeCacheTtlMinutes(s.cacheTtlMinutes),
-        compactRecommendK: normalizeCompactRecommendK(s.compactRecommendK),
-        opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
+        extraHomeRoots: Array.isArray(s.extraHomeRoots)
+          ? s.extraHomeRoots.filter((x: unknown) => typeof x === 'string').join(',')
+          : typeof s.extraHomeRoots === 'string'
+            ? s.extraHomeRoots
+            : '',
+        enableMagpieAttribution: s.enableMagpieAttribution !== false,
+        magpieRoutingDir: typeof s.magpieRoutingDir === 'string' ? s.magpieRoutingDir : '',
         piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
-        hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
-        dshSessionsPath: typeof s.dshSessionsPath === 'string' ? s.dshSessionsPath : '',
-        zcodeDbPath: typeof s.zcodeDbPath === 'string' ? s.zcodeDbPath : '',
         enabledSources: {
-          antigravity: s.enableAntigravity !== false,
-          claude: s.enableClaude !== false,
           codex: s.enableCodex !== false,
-          opencode: s.enableOpenCode !== false,
-          gemini: s.enableGemini !== false,
-          pi: s.enablePi !== false,
-          hermes: s.enableHermes !== false,
-          dsh: s.enableDsh !== false,
-          zcode: s.enableZcode !== false,
-          copilot: s.enableCopilot !== false,
-          omp: s.enableOmp !== false,
-          'prime-agent': s.enablePrimeAgent !== false,
-          openclaw: s.enableOpenClaw !== false,
-          qoder: s.enableQoder !== false,
-          kimi: s.enableKimi !== false,
-          muse: s.enableMuse !== false,
-          devin: s.enableDevin !== false,
-          jcode: s.enableJcode !== false,
-          droid: s.enableDroid !== false,
-          'qwen-code': s.enableQwenCode !== false
+          pi: s.enablePi !== false
         }
       }
+      lastSettingsSyncAt = Date.now()
       return true
     } catch {
       /* keep current config */
@@ -420,24 +319,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return false
     }
   }
-  const syncValueDisplayMode = async (): Promise<boolean> => {
-    if (stopped) return false
-    if (!orca.storage || typeof orca.storage.get !== 'function') {
-      valueDisplayModeLoaded = true
-      return false
-    }
-    const myEpoch = ++valueDisplayEpoch
-    try {
-      const stored = await orca.storage.get(VALUE_DISPLAY_MODE_STORAGE_KEY)
-      if (stopped || myEpoch !== valueDisplayEpoch) return false
-      valueDisplayMode = normalizeValueDisplayMode(stored)
-      valueDisplayModeLoaded = true
-      return true
-    } catch {
-      return false
-    }
-  }
-  const initialStorageReady = Promise.all([syncCollapsedSections(), syncValueDisplayMode()])
+  const initialStorageReady = syncCollapsedSections()
 
   const buildPriorityLookupSpec = (params: {
     pinnedKey: string | null
@@ -658,6 +540,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     knownProviderByVariant: Map<string, AgentSource | 'ambiguous'>
     workingEntries: Array<{ id: string; source: AgentSource | null }>
     isSharedPathWorkspace: boolean
+    hostTitles: Map<string, string>
   }> => {
     let focusedWorkspace: MetricsStatePayload['focusedWorkspace'] = null
     let focusedHint: FocusedSessionHint | null = null
@@ -694,6 +577,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       rawAgent?: string
       source: AgentSource | null
     }> = []
+    // Host API titles (agents.list / agent.listSessions `title` fields,
+    // plugin-host-api.md) keyed by session id variant. Lower priority than
+    // the domain DB conversationName; listSessions beats agents.list
+    // (terminal title) when both name the same session.
+    const hostTitles = new Map<string, string>()
+    const recordHostTitle = (sessionId: unknown, title: unknown, overwrite: boolean) => {
+      if (typeof sessionId !== 'string' || !sessionId.trim()) return
+      if (typeof title !== 'string' || !title.trim()) return
+      for (const v of normalizeNativeIdVariants(sessionId)) {
+        if (overwrite || !hostTitles.has(v)) hostTitles.set(v, title.trim())
+      }
+    }
     const rawRuntimeSessions: Array<{
       sessionId?: string
       inFocused: boolean
@@ -730,8 +625,18 @@ export default function activate(orca: OrcaWorkerApi): void {
             }))
             .filter((t) => Boolean(t.id))
         }
+        for (const t of ctxTerminals) recordHostTitle(t.sessionId, t.title, false)
         focusedHint = extractFocusedSessionHint(ctx)
-        if (!focusedHint && ctx.workspaceId && ctx.workspaceId === lastEventWorkspaceId) {
+        // Event hint is only a short bridge while readContext catches up.
+        // Without expiry it sticks forever when the user switches tabs
+        // inside one workspace (no workspace.changed fires), pinning the
+        // panel to the first conversation.
+        if (
+          !focusedHint &&
+          ctx.workspaceId &&
+          ctx.workspaceId === lastEventWorkspaceId &&
+          Date.now() - lastEventFocusedHintAt < 10_000
+        ) {
           focusedHint = lastEventFocusedHint
         }
       }
@@ -753,10 +658,24 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
-      if (orca.host.has('agents.list')) {
+      // Without a focused workspace there is no selector to list agents by;
+      // calling with undefined makes the host log selector_not_found every poll.
+      if (
+        focusedWorkspace?.id &&
+        orca.host.has('agents.list') &&
+        agentsListBackoff.shouldCall(focusedWorkspace.id)
+      ) {
+        const wsId = focusedWorkspace.id
         const ag = await orca.host
-          .call('agents.list', focusedWorkspace?.id ? { workspaceId: focusedWorkspace.id } : undefined)
-          .catch(() => null)
+          .call('agents.list', { workspaceId: wsId })
+          .then((r) => {
+            agentsListBackoff.recordSuccess(wsId)
+            return r
+          })
+          .catch(() => {
+            agentsListBackoff.recordFailure(wsId)
+            return null
+          })
         for (const a of ag?.agents || []) {
           const agentWsId = typeof (a as any).workspaceId === 'string' ? (a as any).workspaceId : undefined
           if (focusedWorkspace?.id && agentWsId && !sameOrcaWorkspace(agentWsId, focusedWorkspace.id)) {
@@ -775,6 +694,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             rawAgent: agentRaw?.trim() || undefined,
             source: normalizeAgentHint(agentRaw)
           })
+          recordHostTitle(a.sessionId, (a as any).title, false)
         }
       }
 
@@ -807,6 +727,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             rawAgent: sessAgentRaw?.trim() || undefined,
             source: normalizeAgentHint(sessAgentRaw)
           })
+          recordHostTitle(s.sessionId, (s as any).title, true)
         }
       }
     } catch {
@@ -1015,7 +936,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       terminalRawProviderMap,
       knownProviderByVariant,
       workingEntries,
-      isSharedPathWorkspace
+      isSharedPathWorkspace,
+      hostTitles
     }
   }
 
@@ -1099,48 +1021,40 @@ export default function activate(orca: OrcaWorkerApi): void {
     await openSidebarPanel()
   }
 
+  let lastBarSig = ''
+  let lastBarErrorLog = ''
   const pushStatusBar = (state: MetricsStatePayload): void => {
     if (stopped || !orca.host.has('statusBar.update')) return
-    const text = clampStatusBarText(state.statusBarText)
-    const tooltip = buildStatusBarTooltip(
-      state.active,
-      state.config.tokenScope,
-      state.followMode,
-      state.config.clickOpenMode,
-      state.focusedWorkspace?.name,
-      state.resolvedLanguage,
-      state.cacheHealth,
-      state.valueDisplayMode === 'tokens-only',
-      state.focusedAgent
-    )
-    const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
-    if (sig !== lastBarSig) {
-      lastBarSig = sig
-      void orca.host
-        .call('statusBar.update', {
-          id: ITEM_ID,
-          text,
-          icon: 'bar-chart-3',
-          tone: state.statusBarTone,
-          tooltip,
-          visible: true
-        })
-        .then(() => {
-          if (lastBarSig === sig) lastBarErrorLog = ''
-        })
-        .catch((err) => {
-          if (lastBarSig === sig) lastBarSig = ''
-          const msg = err instanceof Error ? err.message : String(err)
-          if (msg && msg !== lastBarErrorLog) {
-            lastBarErrorLog = msg
-            orca.log(`[statusBar] update failed: ${msg}`)
-          }
-        })
-    }
+    const sig = `${state.statusBarText}\n${state.statusBarTone}`
+    if (sig === lastBarSig) return
+    lastBarSig = sig
+    void orca.host
+      .call('statusBar.update', {
+        id: STATUS_BAR_ITEM_ID,
+        text: state.statusBarText,
+        icon: 'bar-chart-3',
+        tone: state.statusBarTone,
+        tooltip: '对话用量 Lean（点击展开面板）',
+        visible: true
+      })
+      .then(() => {
+        if (lastBarSig === sig) lastBarErrorLog = ''
+      })
+      .catch((err) => {
+        if (lastBarSig === sig) lastBarSig = ''
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg && msg !== lastBarErrorLog) {
+          lastBarErrorLog = msg
+          orca.log(`[statusBar] update failed: ${msg}`)
+        }
+      })
   }
 
   let broadcastState = (state: MetricsStatePayload): void => {
     if (stopped) return
+    state.statusBarText = formatStatusBarText(state.active, state.followMode)
+    state.statusBarTone = statusBarTone(state.active)
+    pushStatusBar(state)
     const payload = cleanJson(state)
     orca.panels.post('metrics.updated', payload as any)
   }
@@ -1149,23 +1063,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (stopped || !lastState) return null
     const nowMs = Date.now()
     const resolvedLanguage = getResolvedLanguage()
-    const cacheHealth = computeCacheHealth(lastState.active, {
-      nowMs,
-      enableCacheExpiryWarning: config.enableCacheExpiryWarning,
-      cacheTtlMinutes: config.cacheTtlMinutes,
-      compactRecommendK: config.compactRecommendK
-    })
-    const statusBarText = formatStatusBarText(
-      lastState.active,
-      config.tokenScope,
-      config.showAgentPrefix,
-      resolvedLanguage,
-      cacheHealth,
-      config.statusBarPreset,
-      config.statusBarSections,
-      lastState.focusedAgent
-    )
-    const statusBarTone = computeTone(lastState.active, cacheHealth)
     const nextState: MetricsStatePayload = {
       ...lastState,
       updatedAt: nowMs,
@@ -1173,23 +1070,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       config: cloneConfig(config),
       resolvedLanguage,
       pinnedKey,
-      activeCost: computeSessionCostSummary(lastState.active),
-      cacheHealth,
-      statusBarText,
-      statusBarTone
+      statusBarText: formatStatusBarText(lastState.active, lastState.followMode),
+      statusBarTone: statusBarTone(lastState.active)
     }
     if (collapsedSectionsLoaded) {
       nextState.collapsedSections = [...collapsedSections]
     } else {
       delete nextState.collapsedSections
     }
-    if (valueDisplayModeLoaded) {
-      nextState.valueDisplayMode = valueDisplayMode
-    } else {
-      delete nextState.valueDisplayMode
-    }
     lastState = nextState
-    pushStatusBar(nextState)
     broadcastState(nextState)
     return nextState
   }
@@ -1204,6 +1093,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const run = (async (): Promise<MetricsStatePayload> => {
       try {
         await Promise.all([initialSettingsReady, initialStorageReady])
+        // Hand-edited settings.json (e.g. extraHomeRoots written directly)
+        // may not fire onDidChange; re-read settings at most every 30s so
+        // edits apply without a plugin restart. Skipped during own writes.
+        if (pendingSettingWrites === 0 && Date.now() - lastSettingsSyncAt >= SETTINGS_RESYNC_MS) {
+          await syncSettings()
+        }
         const domainIndex = loadOrcaDomainIndex(homeDir)
         const {
           focusedWorkspace,
@@ -1217,7 +1112,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           terminalRawProviderMap,
           knownProviderByVariant,
           workingEntries,
-          isSharedPathWorkspace
+          isSharedPathWorkspace,
+          hostTitles
         } = await resolveHostContext(domainIndex)
 
         const domainMatch = resolveWorkspaceDomainMatch(focusedWorkspace?.id, domainIndex)
@@ -1264,6 +1160,21 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (a.running !== b.running) return a.running ? -1 : 1
           return b.updatedAt - a.updatedAt
         })
+        // Explicit Orca conversation name (manual rename) beats the
+        // adapter's first-message title; re-applied every refresh so a
+        // rename shows up next poll even though the session log (and its
+        // mtime cache) never changed.
+        const titledSessions = applyHostSessionTitles(sessions, domainIndex.nameByIdVariant, hostTitles)
+        if (titledSessions !== sessions) {
+          sessions.length = 0
+          sessions.push(...titledSessions)
+        }
+        if (config.enableMagpieAttribution) {
+          enrichSessionsWithMagpie(
+            sessions,
+            magpieRoutingDirs(homeDir, parseExtraHomeRoots(config.extraHomeRoots), config.magpieRoutingDir)
+          )
+        }
 
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
@@ -1274,7 +1185,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           otherWorkspaceNativeIds: domainMatch.otherWorkspaceNativeIds,
           strictWorkspaceIsolation
         }
-        const { session: active, followMode, focusedAgent } = pickActiveSession(sessions, {
+        const { session: active, followMode, focusedAgent, fallbackBlockedReason } = pickActiveSession(sessions, {
           pinnedKey,
           ...focusScopeOpts,
           hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
@@ -1299,23 +1210,30 @@ export default function activate(orca: OrcaWorkerApi): void {
         const liveConfig: PluginConfig = cloneConfig(config)
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
-        const cacheHealth = computeCacheHealth(active, {
-          nowMs,
-          enableCacheExpiryWarning: liveConfig.enableCacheExpiryWarning,
-          cacheTtlMinutes: liveConfig.cacheTtlMinutes,
-          compactRecommendK: liveConfig.compactRecommendK
-        })
-        const statusBarText = formatStatusBarText(
-          active,
-          liveConfig.tokenScope,
-          liveConfig.showAgentPrefix,
-          resolvedLanguage,
-          cacheHealth,
-          liveConfig.statusBarPreset,
-          liveConfig.statusBarSections,
-          focusedAgent
-        )
-        const statusBarTone = computeTone(active, cacheHealth)
+
+        const effectiveExtraRoots = parseExtraHomeRoots(config.extraHomeRoots)
+        const scanStats = getExtraRootScanStats()
+        const extraSessionCount = sessions.filter((x) => x.originRoot).length
+        const diagnostics: DiagnosticsInfo = {
+          extraHomeRoots: effectiveExtraRoots,
+          roots: effectiveExtraRoots.map((root) => {
+            const stat = scanStats.find((r) => r.root === root)
+            return {
+              root,
+              sessionCount: sessions.filter((x) => x.originRoot === root).length,
+              lastScanAt: stat?.lastScanAt ?? null,
+              readable: stat?.readable ?? null
+            }
+          }),
+          localSessionCount: sessions.length - extraSessionCount,
+          ...(fallbackBlockedReason
+            ? { fallbackNote: fallbackBlockedReason }
+            : active && !active.originRoot && extraSessionCount > 0
+              ? { fallbackNote: '当前显示聚焦/本机匹配会话，额外根会话未回退显示' }
+              : effectiveExtraRoots.length && extraSessionCount === 0
+                ? { fallbackNote: '额外根已设置但扫到 0 个会话（路径不可读或该 home 下无 pi/codex 等日志）' }
+                : {})
+        }
 
         const state: MetricsStatePayload = {
           updatedAt: nowMs,
@@ -1328,17 +1246,14 @@ export default function activate(orca: OrcaWorkerApi): void {
           followMode,
           ...(focusedAgent ? { focusedAgent } : {}),
           active,
-          activeCost: computeSessionCostSummary(active),
-          cacheHealth,
+          statusBarText: formatStatusBarText(active, followMode),
+          statusBarTone: statusBarTone(active),
           sessions: displaySessions,
+          diagnostics,
           ...(collapsedSectionsLoaded ? { collapsedSections: [...collapsedSections] } : {}),
-          ...(valueDisplayModeLoaded ? { valueDisplayMode } : {}),
-          statusBarText,
-          statusBarTone
         }
         if (stopped) return state
         lastState = state
-        pushStatusBar(state)
         broadcastState(state)
         return state
       } finally {
@@ -1385,94 +1300,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     pollTimer.unref?.()
   }
 
-  const loadProjectCatalog = async (): Promise<ProjectCatalog> => {
-    const projects: KnownProjectInfo[] = []
-    const workspaces: KnownWorkspaceInfo[] = []
-    try {
-      if (orca.host.has('project.list')) {
-        const res = await orca.host.call('project.list').catch(() => null)
-        for (const p of res?.projects || []) {
-          if (p?.id && p?.name) {
-            projects.push({ id: p.id, name: p.name, path: p.path || undefined })
-          }
-        }
-      }
-      if (orca.host.has('workspace.list')) {
-        const res = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
-        for (const w of res?.workspaces || []) {
-          if (w?.id) {
-            workspaces.push({
-              id: w.id,
-              name: w.name || undefined,
-              path: w.path || undefined,
-              projectId: w.projectId ?? null,
-              projectName: w.project ?? null
-            })
-          }
-        }
-      }
-    } catch {
-      /* best-effort host catalog */
-    }
-    const domainIndex = loadOrcaDomainIndex(homeDir)
-    return {
-      projects,
-      workspaces,
-      workspaceIdByNativeId: domainIndex.workspaceKeyByNativeId
-    }
-  }
-
-  const getHistoryPayload = async (
-    range: HistoryRange,
-    force = false
-  ): Promise<UsageHistoryPayload> => {
-    const now = Date.now()
-    if (force || !historyCache || now - historyCache.fetchedAt > 60_000) {
-      const scanned = collectAllSessions(
-        config,
-        homeDir,
-        HISTORY_PER_SOURCE_SESSION_CAP,
-        [],
-        (HISTORY_SCAN_WINDOW_DAYS + 1) * 86_400_000
-      )
-      historyCache = { fetchedAt: now, sessions: scanned }
-    }
-    const merged = lastState?.sessions?.length
-      ? [...historyCache.sessions, ...lastState.sessions]
-      : historyCache.sessions
-    const catalog = await loadProjectCatalog()
-    return buildUsageHistory(merged, range, now, catalog, {
-      scanWindowDays: HISTORY_SCAN_WINDOW_DAYS,
-      perSourceSessionCap: HISTORY_PER_SOURCE_SESSION_CAP
-    })
-  }
-
   const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
     const nowMs = Date.now()
-    const cacheHealth = computeCacheHealth(state.active, {
-      nowMs,
-      enableCacheExpiryWarning: state.config.enableCacheExpiryWarning,
-      cacheTtlMinutes: state.config.cacheTtlMinutes,
-      compactRecommendK: state.config.compactRecommendK
-    })
-    const statusBarText = formatStatusBarText(
-      state.active,
-      state.config.tokenScope,
-      state.config.showAgentPrefix,
-      state.resolvedLanguage,
-      cacheHealth,
-      state.config.statusBarPreset,
-      state.config.statusBarSections,
-      state.focusedAgent
-    )
-    const statusBarTone = computeTone(state.active, cacheHealth)
     return {
       ...state,
       updatedAt: nowMs,
       stateSeq: ++stateSeq,
-      cacheHealth,
-      statusBarText,
-      statusBarTone
+      statusBarText: formatStatusBarText(state.active, state.followMode),
+      statusBarTone: statusBarTone(state.active)
     }
   }
 
@@ -1584,16 +1419,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const fresh = refreshStateFreshness(lastState)
         lastState = fresh
-        pushStatusBar(fresh)
         return cleanJson(fresh)
       }
       case 'refresh':
-        historyCache = null
         return cleanJson(await refresh())
-      case 'getHistory': {
-        const range = normalizeHistoryRange(rec.range)
-        return cleanJson(await getHistoryPayload(range, Boolean(rec.force)))
-      }
       case 'pinSession': {
         pinnedKey = typeof rec.key === 'string' && rec.key ? rec.key : null
         if (lastState) {
@@ -1603,21 +1432,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (pinned) {
             const nowMs = Date.now()
             const resolvedLanguage = getResolvedLanguage()
-            const cacheHealth = computeCacheHealth(pinned, {
-              nowMs,
-              enableCacheExpiryWarning: config.enableCacheExpiryWarning,
-              cacheTtlMinutes: config.cacheTtlMinutes,
-              compactRecommendK: config.compactRecommendK
-            })
-            const statusBarText = formatStatusBarText(
-              pinned,
-              config.tokenScope,
-              config.showAgentPrefix,
-              resolvedLanguage,
-              cacheHealth,
-              config.statusBarPreset,
-              config.statusBarSections
-            )
             lastState = {
               ...lastState,
               updatedAt: nowMs,
@@ -1627,106 +1441,15 @@ export default function activate(orca: OrcaWorkerApi): void {
               selectedKey: pinned.key,
               followMode: 'pinned',
               active: pinned,
-              activeCost: computeSessionCostSummary(pinned),
-              cacheHealth,
-              statusBarText,
-              statusBarTone: computeTone(pinned, cacheHealth)
+              statusBarText: formatStatusBarText(pinned, 'pinned'),
+              statusBarTone: statusBarTone(pinned)
             }
-            pushStatusBar(lastState)
             broadcastState(lastState)
           } else {
             lastState = { ...lastState, pinnedKey }
           }
         }
         return cleanJson(await refresh())
-      }
-      case 'setScope': {
-        const next = normalizeScope(rec.scope)
-        return persistSettingChanges('tokenScope', () => ({
-          patch: { tokenScope: next },
-          writes: [['tokenScope', next]]
-        }))
-      }
-      case 'setStatusBarPreset': {
-        const next: StatusBarPreset = normalizeStatusBarPreset(rec.preset)
-        return persistSettingChanges('statusBarPreset', () => {
-          const patch: Partial<PluginConfig> = { statusBarPreset: next }
-          const writes: Array<[string, unknown]> = [['statusBarPreset', next]]
-          if (rec.sections !== undefined) {
-            const nextSections = normalizeStatusBarSections(rec.sections)
-            patch.statusBarSections = nextSections
-            writes.push(['statusBarSections', serializeStatusBarSections(nextSections)])
-          }
-          return { patch, writes }
-        })
-      }
-      case 'setStatusBarSections': {
-        const nextSections = normalizeStatusBarSections(rec.sections)
-        const serialized = serializeStatusBarSections(nextSections)
-        const nextPreset: StatusBarPreset =
-          rec.preset !== undefined ? normalizeStatusBarPreset(rec.preset) : 'custom'
-        return persistSettingChanges('statusBarSections', () => ({
-          patch: {
-            statusBarPreset: nextPreset,
-            statusBarSections: nextSections
-          },
-          writes: [
-            ['statusBarPreset', nextPreset],
-            ['statusBarSections', serialized]
-          ]
-        }))
-      }
-      case 'setTheme': {
-        const next = normalizeTheme(rec.theme)
-        return persistSettingChanges('panelTheme', () => ({
-          patch: { panelTheme: next },
-          writes: [['panelTheme', next]]
-        }))
-      }
-      case 'setLanguage': {
-        const next = normalizeLanguage(rec.language)
-        return persistSettingChanges('language', () => ({
-          patch: { language: next },
-          writes: [['language', next]]
-        }))
-      }
-      case 'togglePrefix': {
-        const next = Boolean(rec.show)
-        return persistSettingChanges('showAgentPrefix', () => ({
-          patch: { showAgentPrefix: next },
-          writes: [['showAgentPrefix', next]]
-        }))
-      }
-      case 'setClickOpenMode': {
-        const next = normalizeClickOpenMode(rec.mode)
-        return persistSettingChanges('clickOpenMode', () => ({
-          patch: { clickOpenMode: next },
-          writes: [['clickOpenMode', next]]
-        }))
-      }
-      case 'setCacheExpiryWarningEnabled': {
-        const next = Boolean(rec.enabled)
-        return persistSettingChanges('enableCacheExpiryWarning', () => ({
-          patch: { enableCacheExpiryWarning: next },
-          writes: [['enableCacheExpiryWarning', next]]
-        }))
-      }
-      case 'setCacheExpiryConfig': {
-        return persistSettingChanges('cacheExpiryConfig', () => {
-          const patch: Partial<PluginConfig> = {}
-          const writes: Array<[string, unknown]> = []
-          if (rec.cacheTtlMinutes !== undefined) {
-            const nextTtl = normalizeCacheTtlMinutes(rec.cacheTtlMinutes)
-            patch.cacheTtlMinutes = nextTtl
-            writes.push(['cacheTtlMinutes', nextTtl])
-          }
-          if (rec.compactRecommendK !== undefined) {
-            const nextCompact = normalizeCompactRecommendK(rec.compactRecommendK)
-            patch.compactRecommendK = nextCompact
-            writes.push(['compactRecommendK', nextCompact])
-          }
-          return { patch, writes }
-        })
       }
       case 'setCollapsedSections': {
         const hasSingleSection = typeof rec.section === 'string' && typeof rec.collapsed === 'boolean'
@@ -1791,42 +1514,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
         return task
       }
-      case 'setValueDisplayMode': {
-        const nextMode = normalizeValueDisplayMode(rec.mode)
-        pendingValueDisplayWrites++
-        const run = async (): Promise<MetricsStatePayload> => {
-          try {
-            if (stopped) throw new Error('Plugin deactivated')
-            await Promise.all([initialSettingsReady, initialStorageReady])
-            if (stopped) throw new Error('Plugin deactivated')
-            if (orca.storage && typeof orca.storage.set === 'function') {
-              try {
-                await orca.storage.set(VALUE_DISPLAY_MODE_STORAGE_KEY, nextMode)
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err)
-                orca.log(`[storage] failed to persist valueDisplayMode: ${msg}`)
-                throw err
-              }
-            }
-            if (stopped) throw new Error('Plugin deactivated')
-            valueDisplayEpoch++
-            valueDisplayMode = nextMode
-            valueDisplayModeLoaded = true
-            const latest = applyConfigToLastState() || (await refresh())
-            return cleanJson(latest)
-          } finally {
-            pendingValueDisplayWrites = Math.max(0, pendingValueDisplayWrites - 1)
-          }
-        }
-        const task = valueDisplayWriteChain.then(run, run)
-        valueDisplayWriteChain = task.then(
-          () => undefined,
-          () => undefined
-        )
-        return task
-      }
-      case 'togglePopover':
-        return popover.toggle()
       case 'panelPong': {
         const id = typeof rec.id === 'string' ? rec.id : ''
         const fn = pendingPings.get(id)
@@ -1838,7 +1525,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (scheme === 'light' || scheme === 'dark') {
           if (lastHostTheme !== scheme) {
             lastHostTheme = scheme
-            popover.broadcast('theme.host', { colorScheme: scheme })
           }
         }
         return { ok: true }
@@ -1848,7 +1534,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (locale && locale !== lastHostLocale) {
           const prevLang = getResolvedLanguage()
           lastHostLocale = locale
-          popover.broadcast('locale.host', { locale })
           if (config.language === 'auto' && getResolvedLanguage() !== prevLang) {
             applyConfigToLastState()
           }
@@ -1860,45 +1545,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  const popover = createPopoverController({
-    panelDir: PANEL_DIR,
-    rpc: handleRpc,
-    getTheme: () => ({
-      panelTheme: config.panelTheme,
-      hostTheme: lastHostTheme
-    }),
-    getLocale: () => ({
-      language: config.language,
-      hostLocale: resolveEffectiveHostLocale(lastHostLocale)
-    }),
-    log: (msg) => orca.log(msg),
-    onFallbackToSidebar: openSidebarPanel
-  })
-
-  broadcastState = (state: MetricsStatePayload): void => {
-    if (stopped) return
-    const payload = cleanJson(state)
-    orca.panels.post('metrics.updated', payload as any)
-    popover.broadcast('metrics.updated', payload)
-  }
-
   const rpcNames = [
     'getState',
     'refresh',
-    'getHistory',
     'pinSession',
-    'setScope',
-    'setStatusBarPreset',
-    'setStatusBarSections',
-    'setTheme',
-    'setLanguage',
-    'togglePrefix',
-    'setClickOpenMode',
-    'setCacheExpiryWarningEnabled',
-    'setCacheExpiryConfig',
     'setCollapsedSections',
-    'setValueDisplayMode',
-    'togglePopover',
     'panelPong',
     'reportHostTheme',
     'reportHostLocale'
@@ -1910,20 +1561,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   subs.push(
-    orca.commands.register('turn-metrics.refresh', async () => {
-      historyCache = null
+    orca.commands.register('turn-metrics-lean.refresh', async () => {
       const s = await refresh()
-      return s.statusBarText
+      return s.active ? `${s.active.turnCount} 回合` : '无会话'
     }),
-    orca.commands.register('turn-metrics.togglePopover', async () => {
-      await popover.toggle()
-    }),
-    orca.commands.register('turn-metrics.openPanel', async () => {
+    orca.commands.register('turn-metrics-lean.openPanel', async () => {
       await initialSettingsReady
-      if (config.clickOpenMode === 'popover') {
-        await popover.toggle()
-        return
-      }
       await toggleSidebarPanel()
     })
   )
@@ -1944,6 +1587,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           lastEventSessionByWorkspace.set(wsKey, { sessionId: payload.sessionId, source: evSource })
         }
       }
+      invalidateExtraRootCache()
       scheduleDebouncedRefresh(180)
     }),
     orca.events.on('workspace.changed', (payload) => {
@@ -1954,10 +1598,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       lastEventWorkspaceId = nextWsId
       lastEventFocusedHint = extractFocusedSessionHint(ctx)
+      lastEventFocusedHintAt = Date.now()
+      invalidateExtraRootCache()
       scheduleDebouncedRefresh(50)
     }),
     orca.settings.onDidChange(() => {
-      historyCache = null
       const runSync = () =>
         syncSettings().then((applied) => {
           if (!applied || stopped) return
@@ -2013,30 +1658,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
           return
         }
-        if (change?.key === VALUE_DISPLAY_MODE_STORAGE_KEY) {
-          const runSync = () =>
-            syncValueDisplayMode().then((applied) => {
-              if (!applied || stopped) return
-              applyConfigToLastState()
-            })
-          if (pendingValueDisplayWrites > 0) {
-            const waitAndSync = (): void => {
-              void valueDisplayWriteChain
-                .catch(() => undefined)
-                .then(() => {
-                  if (stopped) return
-                  if (pendingValueDisplayWrites > 0) {
-                    waitAndSync()
-                    return
-                  }
-                  return runSync()
-                })
-            }
-            waitAndSync()
-          } else {
-            void runSync()
-          }
-        }
       })
     )
   }
@@ -2056,7 +1677,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     debounceTimer = null
     pendingTimer = null
     pendingPings.clear()
-    void popover.dispose()
     for (const s of subs) {
       try {
         s.dispose()

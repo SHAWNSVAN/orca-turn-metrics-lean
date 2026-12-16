@@ -13,6 +13,15 @@ export interface OrcaDomainSessionRecord {
   nativeIds: string[]
   lastActivityAt: number
   isOpenTab?: boolean
+  /** Explicit Orca conversation name (record_json.conversationName), e.g. after `orca chat rename`. */
+  conversationName?: string
+  /** Who set the name ('user' = manual rename); absent when Orca did not record it. */
+  conversationNameSource?: string
+}
+
+export interface HostSessionName {
+  name: string
+  source?: string
 }
 
 export interface OrcaDomainIndex {
@@ -20,6 +29,8 @@ export interface OrcaDomainIndex {
   activeOrcaSessionByWorkspaceKey: Map<string, string>
   workspaceKeyByNativeId: Map<string, string>
   openTabSessionIds?: Set<string>
+  /** Explicit conversation names keyed by normalized native/orca session id variant. */
+  nameByIdVariant?: Map<string, HostSessionName>
 }
 
 export interface WorkspaceDomainMatch {
@@ -472,6 +483,7 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
   const activeOrcaSessionByWorkspaceKey = new Map<string, string>()
   const workspaceKeyByNativeId = new Map<string, string>()
   const openTabSessionIds = new Set<string>()
+  const nameByIdVariant = new Map<string, HostSessionName>()
 
   const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
 
@@ -533,7 +545,6 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
             (typeof row.journal_ws_id === 'string' && row.journal_ws_id.trim()) ||
             (typeof parsed?.location?.workspaceId === 'string' && parsed.location.workspaceId.trim()) ||
             ''
-          if (!wsId) continue
 
           const provider = typeof parsed.provider === 'string' ? parsed.provider.toLowerCase() : ''
           const lastActivityAt = Math.max(
@@ -565,6 +576,38 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
             }
           }
 
+          // Explicit conversation name: `orca chat rename` writes
+          // record_json.conversationName (+ conversationNameSource='user')
+          // and never touches the agent's own session log, so adapters
+          // deriving titles from the first user message cannot see it.
+          // Index it by every id variant even when the workspace is
+          // unknown — the name is still the conversation's name.
+          const conversationName =
+            typeof parsed.conversationName === 'string' && parsed.conversationName.trim()
+              ? parsed.conversationName.trim()
+              : undefined
+          const conversationNameSource =
+            typeof parsed.conversationNameSource === 'string' && parsed.conversationNameSource.trim()
+              ? parsed.conversationNameSource.trim()
+              : undefined
+          if (conversationName) {
+            const entry: HostSessionName = {
+              name: conversationName,
+              ...(conversationNameSource ? { source: conversationNameSource } : {})
+            }
+            for (const id of [row.session_id, ...orderedNativeIds]) {
+              for (const variant of normalizeNativeIdVariants(id)) {
+                const prev = nameByIdVariant.get(variant)
+                // A manual ('user') name beats an auto-generated one for
+                // the same id; otherwise first record wins.
+                if (!prev || (prev.source !== 'user' && entry.source === 'user')) {
+                  nameByIdVariant.set(variant, entry)
+                }
+              }
+            }
+          }
+          if (!wsId) continue
+
           const rec: OrcaDomainSessionRecord = {
             orcaSessionId: row.session_id,
             workspaceId: wsId,
@@ -572,7 +615,9 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
             adoptedNativeId: row.adopted_native_id,
             nativeIds: orderedNativeIds,
             lastActivityAt,
-            isOpenTab: openTabSessionIds.size > 0 ? openTabSessionIds.has(row.session_id.toLowerCase()) : undefined
+            isOpenTab: openTabSessionIds.size > 0 ? openTabSessionIds.has(row.session_id.toLowerCase()) : undefined,
+            ...(conversationName ? { conversationName } : {}),
+            ...(conversationNameSource ? { conversationNameSource } : {})
           }
 
           const allKeys = new Set<string>(workspaceLookupKeys(wsId))
@@ -612,7 +657,8 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
     recordsByWorkspaceKey,
     activeOrcaSessionByWorkspaceKey,
     workspaceKeyByNativeId,
-    openTabSessionIds
+    openTabSessionIds,
+    nameByIdVariant
   }
   cachedIndex = { sig, index }
   return index
@@ -728,4 +774,56 @@ export function resolveWorkspaceDomainMatch(
     activeTabProvider,
     nativeIdEntries
   }
+}
+
+const GENERIC_HOST_TITLES = new Set([
+  'pi', 'codex', 'claude', 'claude code', 'hermes', 'opencode', 'mcode',
+  'minimax', 'antigravity', 'cursor', 'codebuddy', 'gemini', 'copilot',
+  'new chat', 'untitled', '未命名', '未命名会话', '新对话', 'terminal', 'shell'
+])
+
+export function isGenericHostTitle(title?: string | null): boolean {
+  if (!title || !title.trim()) return true
+  return GENERIC_HOST_TITLES.has(title.trim().toLowerCase())
+}
+
+/**
+ * Override adapter-derived titles (first user message) with Orca's explicit
+ * conversation name. Priority: domain conversationName with source='user'
+ * (manual rename) > other domain conversationName > host API title
+ * (agent.listSessions / agents.list `title`, generic placeholders filtered)
+ * > adapter title. Matching is by sessionId + aliases id variants, so it
+ * applies to every adapter (pi/codex/hermes/opencode/mcode) alike. Pure:
+ * returns new session objects only where the title changes, so a rename is
+ * picked up on the next refresh regardless of session-log mtime caches.
+ */
+export function applyHostSessionTitles<T extends { sessionId: string; sessionIdAliases?: string[]; title: string }>(
+  sessions: T[],
+  domainNames?: Map<string, HostSessionName> | null,
+  hostTitles?: Map<string, string> | null
+): T[] {
+  if (!domainNames?.size && !hostTitles?.size) return sessions
+  return sessions.map((session) => {
+    const variants = new Set<string>(normalizeNativeIdVariants(session.sessionId))
+    for (const alias of session.sessionIdAliases || []) {
+      for (const v of normalizeNativeIdVariants(alias)) variants.add(v)
+    }
+    let domainName: HostSessionName | undefined
+    for (const v of variants) {
+      const hit = domainNames?.get(v)
+      if (!hit) continue
+      if (!domainName || (domainName.source !== 'user' && hit.source === 'user')) domainName = hit
+      if (domainName.source === 'user') break
+    }
+    if (domainName && !isGenericHostTitle(domainName.name)) {
+      return domainName.name === session.title ? session : { ...session, title: domainName.name }
+    }
+    for (const v of variants) {
+      const hostTitle = hostTitles?.get(v)
+      if (hostTitle && !isGenericHostTitle(hostTitle)) {
+        return hostTitle === session.title ? session : { ...session, title: hostTitle }
+      }
+    }
+    return session
+  })
 }

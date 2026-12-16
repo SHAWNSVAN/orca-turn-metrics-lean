@@ -3,7 +3,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import {
   ALL_SOURCES,
   calcCachePct,
@@ -1720,7 +1719,6 @@ export function buildSessionMetrics(params: {
   running?: boolean
   turnCount: number
   steps: RawStep[]
-  skipCacheExpiryDetection?: boolean
   /** Explicitly logged model context window limit (tokens), ONLY when reported by the session log. */
   contextWindowTokens?: number
   /** False when latestContext / endContextTokens come from synthetic weights or aggregate session totals rather than real measured calls. */
@@ -1809,9 +1807,6 @@ export function buildSessionMetrics(params: {
       }
     }
 
-    const firstCall =
-      grp.find((s) => Math.max(0, s.input) + Math.max(0, s.cached) + Math.max(0, s.cacheWrite) > 0) ||
-      grp[0]
     const lastCall =
       [...grp]
         .reverse()
@@ -1824,17 +1819,13 @@ export function buildSessionMetrics(params: {
             0
         ) || grp[grp.length - 1]
 
-    const entryInput = firstCall ? Math.max(0, firstCall.input) : 0
-    const entryCached = firstCall ? Math.max(0, firstCall.cached) : 0
-    const entryCacheWrite = firstCall ? Math.max(0, firstCall.cacheWrite) : 0
-    const entryModel = firstCall?.model || tModel
     const endModel = lastCall?.model || tModel
     const lastCallPromptTokens = lastCall
       ? Math.max(0, lastCall.input) + Math.max(0, lastCall.cached) + Math.max(0, lastCall.cacheWrite)
       : 0
     // Only record endContextTokens when the final call actually reported prompt usage;
     // output-only rows must not masquerade as a shrunk full context footprint or trigger
-    // summed-prompt fallback in cache-health detection.
+    // summed-prompt fallback in context-delta detection.
     const endContextMeasured = Boolean(lastCall && lastCallPromptTokens > 0)
     const endContextTokens = endContextMeasured
       ? lastCallPromptTokens + visibleOutputTokens(lastCall!.output, lastCall!.reasoning)
@@ -1855,7 +1846,6 @@ export function buildSessionMetrics(params: {
       startedAt,
       endedAt,
       model: tModel,
-      ...(entryModel ? { entryModel } : {}),
       ...(endModel ? { endModel } : {}),
       input: tIn,
       cached: tCached,
@@ -1867,17 +1857,11 @@ export function buildSessionMetrics(params: {
       durMs: sumDurMs > 0 ? sumDurMs : null,
       tps,
       live,
-      entryInput,
-      entryCached,
-      entryCacheWrite,
       ...(endContextTokens !== undefined ? { endContextTokens } : { endContextMeasured: false })
     })
   }
 
-  if (!params.skipCacheExpiryDetection) {
-    annotateCacheExpiryTurns(turns)
-    annotateTurnContextDeltas(turns)
-  }
+  annotateTurnContextDeltas(turns)
 
   const lastStep = steps[steps.length - 1]
   const latestContext: ContextSnapshot | null = lastStep
@@ -2155,6 +2139,15 @@ export function buildSessionMetrics(params: {
     params.hasMeasuredContext === false
       ? undefined
       : parsePositiveContextWindow(params.contextWindowTokens)
+  // Last turn activity: newest recorded step timestamp; updatedAt (itself
+  // derived from step/event times) is the fallback when steps carry none.
+  let lastTurnAt = 0
+  for (const st of steps) {
+    if (st.endedAt > lastTurnAt) lastTurnAt = st.endedAt
+    if (st.startedAt > lastTurnAt) lastTurnAt = st.startedAt
+  }
+  if (!(lastTurnAt > 0)) lastTurnAt = params.updatedAt > 0 ? params.updatedAt : 0
+
   const cleanAliases = Array.isArray(params.sessionIdAliases)
     ? [
         ...new Set(
@@ -2175,6 +2168,7 @@ export function buildSessionMetrics(params: {
     branch: params.branch,
     model: lastModel,
     updatedAt: params.updatedAt,
+    lastTurnAt: lastTurnAt,
     running: Boolean(params.running),
     turnCount: effectiveTurnCount,
     totals: {

@@ -19,6 +19,7 @@ export type AgentSource =
   | 'jcode'
   | 'droid'
   | 'qwen-code'
+  | 'mcode'
 
 export interface FocusedAgentInfo {
   id: string
@@ -27,17 +28,10 @@ export interface FocusedAgentInfo {
   hasLocalMetrics: boolean
 }
 
-export type TokenScope = 'session' | 'turn' | 'context'
-
-export type StatusBarPreset = 'minimal' | 'standard' | 'full' | 'custom'
-
-export type StatusBarSection = 'tokens' | 'cache' | 'reasoning' | 'turns' | 'ttft' | 'speed'
-
-export type CollapsibleSectionId = 'controls' | 'cacheHealth' | 'turns' | 'sessions'
+export type CollapsibleSectionId = 'controls' | 'turns' | 'sessions'
 
 export const ALL_COLLAPSIBLE_SECTIONS: readonly CollapsibleSectionId[] = [
   'controls',
-  'cacheHealth',
   'turns',
   'sessions'
 ] as const
@@ -90,89 +84,11 @@ export function normalizeModelName(raw?: string | null, provider?: string | null
   return `${preservedPrefix}${m}${isFree ? ':free' : ''}`
 }
 
-export const ALL_STATUS_BAR_SECTIONS: readonly StatusBarSection[] = [
-  'tokens',
-  'cache',
-  'reasoning',
-  'turns',
-  'ttft',
-  'speed'
-] as const
-
-export const DEFAULT_STATUS_BAR_SECTIONS: readonly StatusBarSection[] = [
-  'tokens',
-  'cache',
-  'reasoning',
-  'turns',
-  'ttft',
-  'speed'
-] as const
-
-export const PRESET_STATUS_BAR_SECTIONS: Record<
-  Exclude<StatusBarPreset, 'custom'>,
-  readonly StatusBarSection[]
-> = {
-  minimal: ['speed'],
-  standard: ['tokens', 'cache', 'ttft', 'speed'],
-  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
-}
-
-const VALID_SECTION_SET = new Set<string>(ALL_STATUS_BAR_SECTIONS)
-
-export function normalizeStatusBarPreset(v: unknown): StatusBarPreset {
-  if (v === 'minimal' || v === 'standard' || v === 'full' || v === 'custom') return v
-  return 'full'
-}
-
-export function normalizeStatusBarSections(v: unknown): StatusBarSection[] {
-  if (v === undefined || v === null) return [...DEFAULT_STATUS_BAR_SECTIONS]
-  const rawList: string[] = Array.isArray(v)
-    ? v.map((x) => String(x || '').trim().toLowerCase())
-    : typeof v === 'string'
-      ? v
-          .split(/[,\s|]+/)
-          .map((x) => x.trim().toLowerCase())
-          .filter(Boolean)
-      : []
-  const picked = new Set<StatusBarSection>()
-  for (const item of rawList) {
-    if (VALID_SECTION_SET.has(item)) {
-      picked.add(item as StatusBarSection)
-    }
-  }
-  const ordered = ALL_STATUS_BAR_SECTIONS.filter((s) => picked.has(s))
-  // Guard: never allow an empty status bar; fall back cleanly to tokens + speed
-  return ordered.length > 0 ? ordered : ['tokens', 'speed']
-}
-
-export function serializeStatusBarSections(sections: readonly StatusBarSection[]): string {
-  return normalizeStatusBarSections(sections).join(',')
-}
-
-export function resolveEffectiveStatusBarSections(
-  preset: StatusBarPreset,
-  customSections?: readonly StatusBarSection[] | string
-): StatusBarSection[] {
-  const normPreset = normalizeStatusBarPreset(preset)
-  if (normPreset === 'custom') {
-    return normalizeStatusBarSections(customSections)
-  }
-  return [...PRESET_STATUS_BAR_SECTIONS[normPreset]]
-}
-
 export type PanelTheme = 'auto' | 'light' | 'dark'
 
 export type LanguagePreference = 'auto' | 'zh' | 'en'
 
 export type ResolvedLanguage = 'zh' | 'en'
-
-export type HistoryRange = '365d' | '90d' | '30d' | '7d'
-
-export type ValueDisplayMode = 'api-value' | 'tokens-only'
-
-export function normalizeValueDisplayMode(v: unknown): ValueDisplayMode {
-  return v === 'tokens-only' ? 'tokens-only' : 'api-value'
-}
 
 export function toLocalDateKey(ts: number): string {
   const d = new Date(ts)
@@ -195,6 +111,7 @@ export type FollowMode =
   | 'workspace-empty'
   | 'unsupported-agent'
   | 'global-fallback'
+  | 'extra-root-fallback'
 
 export const ALL_SOURCES: AgentSource[] = [
   'antigravity',
@@ -216,7 +133,8 @@ export const ALL_SOURCES: AgentSource[] = [
   'devin',
   'jcode',
   'droid',
-  'qwen-code'
+  'qwen-code',
+  'mcode'
 ]
 
 export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; color: string }> = {
@@ -239,7 +157,8 @@ export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; col
   devin: { name: 'Devin', tag: 'DVN', color: '#6ee7b7' },
   jcode: { name: 'Jcode', tag: 'JCD', color: '#93c5fd' },
   droid: { name: 'Droid', tag: 'DRD', color: '#fdba74' },
-  'qwen-code': { name: 'Qwen Code', tag: 'QWN', color: '#c4b5fd' }
+  'qwen-code': { name: 'Qwen Code', tag: 'QWN', color: '#c4b5fd' },
+  mcode: { name: 'MiniMax Code', tag: 'MCD', color: '#f87171' }
 }
 
 /**
@@ -313,32 +232,6 @@ export function resolveOrcaAgentDisplayName(rawAgent?: string | null): string {
   return clean
 }
 
-export type CacheFreshnessStatus = 'disabled' | 'running' | 'warm' | 'expiring' | 'cold'
-
-export interface CacheHealthInfo {
-  enabled: boolean
-  status: CacheFreshnessStatus
-  coldResendTokens: number
-  lastActivityAt: number
-  idleMs: number
-  ttlMs: number
-  remainingMs: number
-  /** Configured setting value (0 = Auto by agent, 1..1440 = explicit custom minutes). */
-  cacheTtlMinutes: number
-  /** Effective TTL minutes actually applied (auto-resolved by provider/model or custom). */
-  effectiveTtlMinutes: number
-  /** True when using automatic provider/model cache window (cacheTtlMinutes === 0). */
-  isAutoTtl: boolean
-  /** Detected provider/model family label used for auto TTL (undefined when custom fixed TTL is set). */
-  ttlProvider?: string
-  compactRecommendK: number
-  coldCostUsd: number | null
-  warmCostUsd: number | null
-  extraCostUsd: number | null
-  suggestCompact: boolean
-  model?: string
-}
-
 export interface TurnMetric {
   turnIndex: number
   startedAt: number
@@ -357,12 +250,6 @@ export interface TurnMetric {
   durMs: number | null
   tps: number | null
   live: boolean
-  /** First model call prompt tokens of this turn (used for accurate cache-miss detection). */
-  entryInput?: number
-  entryCached?: number
-  entryCacheWrite?: number
-  /** Model reported on the first prompt-bearing call of this turn. */
-  entryModel?: string
   /** Model reported on the final call of this turn. */
   endModel?: string
   /** Final model call context footprint at the end of this turn (omitted when final call lacks prompt usage). */
@@ -371,8 +258,6 @@ export interface TurnMetric {
   endContextMeasured?: boolean
   /** Net change in endContextTokens compared to the immediately preceding turn (omitted/null on first turn, synthetic turns, or cross-model transitions). */
   contextDeltaTokens?: number | null
-  /** Estimated tokens recomputed uncached due to prompt cache expiry (>= 2000). */
-  cacheExpiredTokens?: number
 }
 
 export interface ContextSnapshot {
@@ -429,42 +314,23 @@ export interface UnattributedUsage {
   byModel?: UnattributedModelUsage[]
 }
 
-export interface ModelPricePerM {
-  input: number
-  cached: number
-  cacheWrite: number
-  output: number
-}
 
-export interface PricingCoverage {
-  pricedTokens: number
-  unpricedTokens: number
-  unpricedModelCount: number
-  coveragePct: number
-}
 
-export interface SessionCostModelBreakdown {
-  model: string
-  totalTokens: number
-  estimatedCostUsd: number | null
-  savedUsd: number
-  hasPublicRate: boolean
-  officialRate: ModelPricePerM | null
-}
 
-export interface SessionCostSummary {
-  estimatedCostUsd: number | null
-  savedUsd: number
-  pricedTokens: number
-  totalTokens: number
-  pricingCoverage: PricingCoverage
-  hasUnpricedModels: boolean
-  /** Official per-1M unit rate for the primary priced model in this session, if any. */
-  officialRate: ModelPricePerM | null
-  /** Primary model name associated with `officialRate`. */
-  primaryModel?: string
-  /** Per-model breakdown ordered by token volume descending. */
-  models: SessionCostModelBreakdown[]
+
+export interface MagpieAttribution {
+  /** Routing alias from the gateway log (e.g. group/executor). */
+  aliasModel?: string
+  provider?: string
+  /** Real backend model that served the latest request. */
+  served?: string
+  tries: number
+  backendChanged: boolean
+  affinityKept?: boolean
+  affinityWhy?: string
+  /** Miss-attribution note, e.g. backend switch / fallback retry. */
+  note?: string
+  at: number
 }
 
 export interface SessionMetrics {
@@ -476,6 +342,8 @@ export interface SessionMetrics {
   branch?: string
   model?: string
   updatedAt: number
+  /** Epoch ms of the last turn's activity (last step end/start; falls back to updatedAt). 0 = unknown. */
+  lastTurnAt: number
   running: boolean
   turnCount: number
   /** Cumulative totals across all turns in this session. */
@@ -501,28 +369,50 @@ export interface SessionMetrics {
   hasMeasuredContext?: boolean
   /** Whether this session belongs to the currently focused workspace. */
   inFocusedWorkspace?: boolean
+  /** Extra home root this session was scanned from (e.g. a WSL home via UNC); unset for the local home. */
+  originRoot?: string
+  /** magpie gateway attribution for the latest request, when routing logs exist. */
+  magpie?: MagpieAttribution
 }
 
 export interface PluginConfig {
   clickOpenMode: ClickOpenMode
   defaultPanelTab: PanelTab
   popoverAutoClose: boolean
-  tokenScope: TokenScope
-  statusBarPreset: StatusBarPreset
-  statusBarSections: StatusBarSection[]
   panelTheme: PanelTheme
   language: LanguagePreference
-  showAgentPrefix: boolean
   pollIntervalSec: number
-  enableCacheExpiryWarning: boolean
-  cacheTtlMinutes: number
-  compactRecommendK: number
+  /** Comma/semicolon-separated extra home roots to scan for agent logs (e.g. WSL homes via \\wsl.localhost\<distro>\home\<user>). */
+  extraHomeRoots: string
+  enableMagpieAttribution: boolean
+  /** Override magpie routing log dir; empty = auto (~/.config/magpie/routing + extra roots). */
+  magpieRoutingDir: string
   opencodeDbPath: string
   piSessionsPath: string
   hermesStatePath: string
   dshSessionsPath?: string
   zcodeDbPath?: string
   enabledSources: Partial<Record<AgentSource, boolean>>
+}
+
+export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning'
+
+export interface RootScanDiagnostic {
+  root: string
+  sessionCount: number
+  /** Epoch ms of the last actual scan of this root (extra roots scan at most every 15s). */
+  lastScanAt: number | null
+  /** Whether the root directory existed/readable at last scan; null = not scanned yet. */
+  readable: boolean | null
+}
+
+export interface DiagnosticsInfo {
+  /** Effective parsed extraHomeRoots (after unescaping/dedupe), empty = not configured. */
+  extraHomeRoots: string[]
+  roots: RootScanDiagnostic[]
+  localSessionCount: number
+  /** Why extra-root (WSL) sessions are not being shown, when applicable. */
+  fallbackNote?: string
 }
 
 export interface MetricsStatePayload {
@@ -543,125 +433,20 @@ export interface MetricsStatePayload {
   /** Focused Orca agent identity when known (used for honest empty/unsupported-metrics display). */
   focusedAgent?: FocusedAgentInfo | null
   active: SessionMetrics | null
-  /** Consumed official API cost estimate for the active live session (parity with Usage History). */
-  activeCost?: SessionCostSummary | null
-  cacheHealth: CacheHealthInfo
+  /** Compact status-bar line (tokens • cache% │ tok/s); '—' when no session. */
+  statusBarText: string
+  statusBarTone: StatusBarTone
   sessions: SessionMetrics[]
+  diagnostics?: DiagnosticsInfo
   /** Persisted collapsed section IDs in Live Session view (stored via plugin storage:own). */
   collapsedSections?: CollapsibleSectionId[]
-  /** Persisted Usage History & Live cost display mode (stored via plugin storage:own). */
-  valueDisplayMode?: ValueDisplayMode
-  statusBarText: string
-  statusBarTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 }
 
-export interface DailyModelBreakdown {
-  model: string
-  totalTokens: number
-  sharePct: number
-  estimatedCostUsd: number | null
-  hasOfficialRate: boolean
-}
 
-export interface DailyHeatmapCell {
-  date: string
-  inputTokens: number
-  cachedTokens: number
-  cacheWriteTokens: number
-  outputTokens: number
-  reasoningTokens: number
-  totalTokens: number
-  cachePct: number
-  sessions: number
-  turns: number
-  models: string[]
-  /** Per-model breakdown for non-zero days (omitted on zero-token days to keep payloads lean). */
-  modelBreakdown?: DailyModelBreakdown[]
-  estimatedCostUsd: number | null
-  pricingCoverage: PricingCoverage
-  level: 0 | 1 | 2 | 3 | 4
-}
 
-export interface ModelUsageSummary {
-  model: string
-  sources: AgentSource[]
-  sessionCount: number
-  turnCount: number
-  input: number
-  cached: number
-  cacheWrite: number
-  output: number
-  reasoning: number
-  totalTokens: number
-  cachePct: number
-  avgTtftMs: number | null
-  avgTps: number | null
-  estimatedCostUsd: number | null
-  hasPublicRate: boolean
-  officialRate: ModelPricePerM | null
-  pricingCoverage: PricingCoverage
-  sharePct: number
-}
 
-export interface AgentUsageSummary {
-  source: AgentSource
-  sessionCount: number
-  turnCount: number
-  totalTokens: number
-  cachedTokens: number
-  cachePct: number
-  sharePct: number
-}
 
-export interface ProjectUsageSummary {
-  projectKey: string
-  projectName: string
-  projectPath?: string
-  sources: AgentSource[]
-  models: string[]
-  sessionCount: number
-  turnCount: number
-  input: number
-  cached: number
-  cacheWrite: number
-  output: number
-  reasoning: number
-  totalTokens: number
-  cachePct: number
-  avgTtftMs: number | null
-  avgTps: number | null
-  estimatedCostUsd: number | null
-  pricingCoverage: PricingCoverage
-  sharePct: number
-}
 
-export interface UsageHistoryPayload {
-  generatedAt: number
-  range: HistoryRange
-  scanWindowDays: number
-  perSourceSessionCap: number
-  sessionCount: number
-  turnCount: number
-  totalTokens: number
-  inputTokens: number
-  cachedTokens: number
-  cacheWriteTokens: number
-  outputTokens: number
-  reasoningTokens: number
-  cachePct: number
-  cacheSavedTokens: number
-  activeDays: number
-  currentStreakDays: number
-  longestStreakDays: number
-  estimatedCostUsd: number | null
-  pricingCoverage: PricingCoverage
-  unattributedTokens: number
-  unattributedSessions: number
-  heatmapDays: DailyHeatmapCell[]
-  models: ModelUsageSummary[]
-  agents: AgentUsageSummary[]
-  projects: ProjectUsageSummary[]
-}
 
 export function calcCachePct(input: number, cached: number, cacheWrite = 0): number {
   const denom = Math.max(0, input) + Math.max(0, cached) + Math.max(0, cacheWrite)
@@ -682,8 +467,6 @@ export function calcReasoningPct(output: number, reasoning: number): number {
   return Math.min(100, Math.max(0, Math.round((r / o) * 100)))
 }
 
-export const STATUS_BAR_TEXT_MAX_LEN = 64
-export const STATUS_BAR_TOOLTIP_MAX_LEN = 256
 
 export function fmtTokens(n: number): string {
   const v = Math.max(0, Number.isFinite(n) ? n : 0)
@@ -704,376 +487,88 @@ export function fmtTps(tps: number | null | undefined, live = false): string {
   return `${live ? '~' : ''}${tps.toFixed(1)} tok/s`
 }
 
-export function pickScopeNumbers(
-  session: SessionMetrics,
-  scope: TokenScope
-): {
-  tokens: number
-  cachePct: number
-  output: number
-  reasoning: number
-  reasoningPct: number
-} {
-  if (scope === 'context' && session.latestContext) {
-    const out = Math.max(0, session.latestContext.output || 0)
-    const reas = Math.max(0, session.latestContext.reasoning || 0)
-    return {
-      tokens: session.latestContext.totalTokens,
-      cachePct: session.latestContext.cachePct,
-      output: out,
-      reasoning: reas,
-      reasoningPct: calcReasoningPct(out, reas)
-    }
-  }
-  if (scope === 'turn' && session.latestTurn) {
-    const t = session.latestTurn
-    const out = Math.max(0, t.output || 0)
-    const reas = Math.max(0, t.reasoning || 0)
-    return {
-      tokens: t.input + t.cached + t.cacheWrite + t.output,
-      cachePct: calcCachePct(t.input, t.cached, t.cacheWrite),
-      output: out,
-      reasoning: reas,
-      reasoningPct: calcReasoningPct(out, reas)
-    }
-  }
-  const out = Math.max(0, session.totals.output || 0)
-  const reas = Math.max(0, session.totals.reasoning || 0)
-  return {
-    tokens: session.totals.totalTokens,
-    cachePct: session.totals.cachePct,
-    output: out,
-    reasoning: reas,
-    reasoningPct: calcReasoningPct(out, reas)
-  }
-}
-
-export function clampStatusBarText(raw: string, maxLen = STATUS_BAR_TEXT_MAX_LEN): string {
-  const singleLine = raw.replace(/[\r\n]+/g, ' ').trim()
-  if (singleLine.length <= maxLen) return singleLine
-  if (maxLen <= 1) return singleLine.slice(0, Math.max(0, maxLen))
-  return `${singleLine.slice(0, maxLen - 1).trimEnd()}…`
-}
-
-function composeSectionCandidates(params: {
-  sections: readonly StatusBarSection[]
-  isCustom: boolean
-  lang: ResolvedLanguage
-  prefix: string
-  tok: string
-  cachePct: number
-  isCold: boolean
-  reasoning: number
-  reasoningPct: number
-  turns: number
-  ttftStr: string
-  ttftShort: string
-  tpsStr: string
-  tpsShort: string
-  tpsTight: string
-}): string[] {
-  const set = new Set<StatusBarSection>(params.sections)
-  const hasTok = set.has('tokens')
-  const hasCache = set.has('cache')
-  const hasReas = set.has('reasoning') && (params.isCustom || params.reasoning > 0)
-  const hasTurns = set.has('turns')
-  const hasTtft = set.has('ttft')
-  const hasSpeed = set.has('speed')
-  const { lang, prefix, tok, cachePct, isCold, reasoning, reasoningPct, turns, ttftStr, ttftShort, tpsStr, tpsShort, tpsTight } = params
-
-  const buildTier = (tier: number): string => {
-    const sep = tier >= 4 ? '│' : ' │ '
-    const dot = tier >= 3 ? '·' : ' • '
-    const parts: string[] = []
-
-    const coldLabel =
-      lang === 'en' ? '⚠Cold' : tier >= 2 ? '⚠已过期' : '⚠缓存已过'
-
-    if (hasTok && hasCache) {
-      const tokPart =
-        tier === 0 ? `${tok} tokens` : tier <= 3 ? `${tok} tok` : tok
-      const cachePart = isCold
-        ? coldLabel
-        : lang === 'en'
-          ? tier <= 1
-            ? `${cachePct}% cache`
-            : `${cachePct}%`
-          : tier <= 1
-            ? `${cachePct}% 缓存`
-            : `${cachePct}%`
-      parts.push(`${tokPart}${dot}${cachePart}`)
-    } else if (hasTok) {
-      const tokPart =
-        tier === 0 ? `${tok} tokens` : tier <= 3 ? `${tok} tok` : tok
-      parts.push(isCold ? `${tokPart}${dot}${coldLabel}` : tokPart)
-    } else if (hasCache) {
-      const cachePart = isCold
-        ? coldLabel
-        : lang === 'en'
-          ? tier <= 2
-            ? `${cachePct}% cache`
-            : `${cachePct}%`
-          : tier <= 2
-            ? `${cachePct}% 缓存`
-            : `${cachePct}%`
-      parts.push(cachePart)
-    } else if (isCold) {
-      parts.push(coldLabel)
-    }
-
-    if (hasReas) {
-      if (reasoning > 0) {
-        if (lang === 'en') {
-          parts.push(tier <= 3 ? `Reas ${reasoningPct}%` : `R${reasoningPct}%`)
-        } else {
-          parts.push(tier <= 2 ? `推理 ${reasoningPct}%` : `推${reasoningPct}%`)
-        }
-      } else {
-        if (lang === 'en') {
-          parts.push(tier <= 3 ? 'Reas --' : 'R--')
-        } else {
-          parts.push(tier <= 2 ? '推理 --' : '推--')
-        }
-      }
-    }
-
-    if (hasTurns) {
-      if (lang === 'en') {
-        const unit = turns === 1 ? 'turn' : 'turns'
-        parts.push(tier <= 2 ? `${turns} ${unit}` : `${turns}t`)
-      } else {
-        parts.push(tier <= 2 ? `${turns} 回合` : tier === 3 ? `${turns}回合` : `${turns}轮`)
-      }
-    }
-
-    if (hasTtft) {
-      parts.push(tier <= 3 ? ttftStr : ttftShort)
-    }
-
-    if (hasSpeed) {
-      parts.push(tier <= 1 ? tpsStr : tier <= 3 ? tpsShort : tpsTight)
-    }
-
-    return `${prefix}${parts.join(sep)}`
-  }
-
-  return [0, 1, 2, 3, 4, 5].map(buildTier)
-}
-
+/**
+ * Compact status-bar line: context tokens, cache hit %, latest tok/s.
+ * Deliberately three fields only — the full-field version wrapped to
+ * three lines in Orca's bottom bar. No session renders a bare dash.
+ */
 export function formatStatusBarText(
   session: SessionMetrics | null,
-  scope: TokenScope,
-  showAgentPrefix: boolean,
-  lang: ResolvedLanguage = 'zh',
-  cacheHealth?: CacheHealthInfo | null,
-  preset: StatusBarPreset = 'full',
-  customSections?: readonly StatusBarSection[] | string,
-  focusedAgent?: FocusedAgentInfo | null
+  followMode?: FollowMode | null
 ): string {
-  const effectivePreset = normalizeStatusBarPreset(preset)
-  if (!session) {
-    if (focusedAgent && !focusedAgent.hasLocalMetrics) {
-      const name = focusedAgent.name || focusedAgent.id
-      if (effectivePreset === 'minimal') {
-        return clampStatusBarText(lang === 'en' ? `${name} · No logs` : `${name} · 无日志`)
-      }
-      return clampStatusBarText(
-        lang === 'en' ? `${name} · No local token logs` : `${name} · 无本地 Token 日志`
-      )
-    }
-    const emptyPrefix =
-      showAgentPrefix && focusedAgent?.source && SOURCE_LABELS[focusedAgent.source]
-        ? `[${SOURCE_LABELS[focusedAgent.source].tag}] `
-        : ''
-    if (effectivePreset === 'minimal') {
-      return clampStatusBarText(`${emptyPrefix}0 tokens`)
-    }
-    if (effectivePreset === 'standard') {
-      return clampStatusBarText(
-        lang === 'en'
-          ? `${emptyPrefix}0 tokens • 0% cache │ TTFT -- │ -- tok/s`
-          : `${emptyPrefix}0 tokens • 0% 缓存 │ TTFT -- │ -- tok/s`
-      )
-    }
-    if (effectivePreset === 'custom') {
-      const sections = normalizeStatusBarSections(customSections)
-      const candidates = composeSectionCandidates({
-        sections,
-        isCustom: true,
-        lang,
-        prefix: emptyPrefix,
-        tok: '0',
-        cachePct: 0,
-        isCold: false,
-        reasoning: 0,
-        reasoningPct: 0,
-        turns: 0,
-        ttftStr: 'TTFT --',
-        ttftShort: 'T --',
-        tpsStr: '-- tok/s',
-        tpsShort: '-- t/s',
-        tpsTight: '--t/s'
-      })
-      for (const candidate of candidates) {
-        if (candidate.length <= STATUS_BAR_TEXT_MAX_LEN) return candidate
-      }
-      return clampStatusBarText(candidates[candidates.length - 1])
-    }
-    const fullCandidates =
-      lang === 'en'
-        ? [
-            `${emptyPrefix}0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s`,
-            `${emptyPrefix}0 tok • 0% cache │ 0 turns │ TTFT -- │ -- t/s`,
-            `${emptyPrefix}0 tok • 0% │ 0t │ TTFT -- │ -- t/s`
-          ]
-        : [
-            `${emptyPrefix}0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s`,
-            `${emptyPrefix}0 tok • 0% 缓存 │ 0 回合 │ TTFT -- │ -- t/s`,
-            `${emptyPrefix}0 tok • 0% │ 0轮 │ TTFT -- │ -- t/s`
-          ]
-    for (const c of fullCandidates) {
-      if (c.length <= STATUS_BAR_TEXT_MAX_LEN) return c
-    }
-    return clampStatusBarText(fullCandidates[fullCandidates.length - 1])
-  }
-  const { tokens, cachePct, reasoning, reasoningPct } = pickScopeNumbers(session, scope)
-  const latest = session.latestTurn
-  const tok = fmtTokens(tokens)
-  const turns = session.turnCount
-  const ttftRaw = latest ? latest.ttftMs : session.avgTtftMs
-  const ttftStr = fmtTtft(ttftRaw)
-  const ttftShort = ttftStr.replace(/^TTFT /, 'T ')
-  const tpsRaw = latest ? latest.tps : session.avgTps
-  const hasTps = tpsRaw != null && Number.isFinite(tpsRaw) && tpsRaw > 0
-  const tpsStr = fmtTps(tpsRaw, Boolean(latest?.live))
-  const tpsShort = tpsStr.replace(/ tok\/s$/, ' t/s')
-  const tpsTight = tpsShort.replace(/ t\/s$/, 't/s')
-  const prefix = showAgentPrefix ? `[${SOURCE_LABELS[session.source].tag}] ` : ''
-  const isCold = cacheHealth?.status === 'cold'
+  if (!session) return '—'
+  const ctx = session.latestContext
+  const tokens = ctx?.totalTokens ?? session.totals.totalTokens
+  const cachePct = ctx?.cachePct ?? session.totals.cachePct ??
+    calcCachePct(session.totals.input, session.totals.cached, session.totals.cacheWrite)
+  const tps = session.latestTurn?.tps
+  const speed = tps != null && Number.isFinite(tps) && tps > 0
+    ? ` │ ${Math.round(tps)} tok/s`
+    : ''
+  const line = `${fmtTokens(tokens)} • ${cachePct}% 缓存${speed}`
+  // Extra-root fallback numbers are NOT the focused workspace's; the panel
+  // labels them 非当前工作区 and the status bar must not silently present
+  // them as current-workspace usage.
+  return followMode === 'extra-root-fallback' ? `非当前·${line}` : line
+}
 
-  // Orca enforces a 64-character max length on statusBar.update `text`.
-  // Step through progressively tighter formats so neither English nor Chinese
-  // (with or without agent prefix, reasoning share, or cold alert) is ever rejected by the host.
-  let candidates: string[]
-  if (effectivePreset === 'minimal') {
-    if (isCold) {
-      candidates =
-        lang === 'en'
-          ? hasTps
-            ? [`${prefix}⚠Cold │ ${tpsStr}`, `${prefix}⚠Cold │ ${tpsShort}`, `${prefix}⚠Cold│${tpsTight}`]
-            : [`${prefix}${tok} tok • ⚠Cold`, `${prefix}${tok}·⚠Cold`]
-          : hasTps
-            ? [`${prefix}⚠已过期 │ ${tpsStr}`, `${prefix}⚠已过期 │ ${tpsShort}`, `${prefix}⚠已过期│${tpsTight}`]
-            : [`${prefix}${tok} tok • ⚠已过期`, `${prefix}${tok}·⚠已过期`]
-    } else {
-      candidates = hasTps
-        ? [`${prefix}${tpsStr}`, `${prefix}${tpsShort}`, `${prefix}${tpsTight}`]
-        : [`${prefix}${tok} tokens`, `${prefix}${tok} tok`, `${prefix}${tok}`]
-    }
-  } else if (effectivePreset === 'standard') {
-    candidates = isCold
-      ? lang === 'en'
-        ? [
-            `${prefix}${tok} • ⚠Cold │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} • ⚠Cold │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok}·⚠Cold │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok}·⚠Cold│${ttftShort}│${tpsTight}`
-          ]
-        : [
-            `${prefix}${tok} • ⚠缓存已过 │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} • ⚠已过期 │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} • ⚠已过期 │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok}·⚠已过期│${ttftShort}│${tpsTight}`
-          ]
-      : [
-          `${prefix}${tok} • ${cachePct}% │ ${ttftStr} │ ${tpsStr}`,
-          `${prefix}${tok} • ${cachePct}% │ ${ttftStr} │ ${tpsShort}`,
-          `${prefix}${tok}·${cachePct}% │ ${ttftStr} │ ${tpsShort}`,
-          `${prefix}${tok}·${cachePct}%│${ttftShort}│${tpsTight}`
-        ]
-  } else if (effectivePreset === 'custom') {
-    candidates = composeSectionCandidates({
-      sections: normalizeStatusBarSections(customSections),
-      isCustom: true,
-      lang,
-      prefix,
-      tok,
-      cachePct,
-      isCold,
-      reasoning,
-      reasoningPct,
-      turns,
-      ttftStr,
-      ttftShort,
-      tpsStr,
-      tpsShort,
-      tpsTight
-    })
-  } else if (reasoning > 0) {
-    // Full preset with logged reasoning tokens -> include compact reasoning ratio segment
-    candidates = composeSectionCandidates({
-      sections: PRESET_STATUS_BAR_SECTIONS.full,
-      isCustom: false,
-      lang,
-      prefix,
-      tok,
-      cachePct,
-      isCold,
-      reasoning,
-      reasoningPct,
-      turns,
-      ttftStr,
-      ttftShort,
-      tpsStr,
-      tpsShort,
-      tpsTight
-    })
+export function statusBarTone(session: SessionMetrics | null): StatusBarTone {
+  if (!session) return 'neutral'
+  if (session.running || session.latestTurn?.live) return 'success'
+  return 'neutral'
+}
+
+/**
+ * Last-turn timestamp for display: the session's recorded lastTurnAt,
+ * falling back to the latest turn's end/start, then updatedAt.
+ * 0 when nothing is known.
+ */
+export function resolveLastTurnAt(session: SessionMetrics | null | undefined): number {
+  if (!session) return 0
+  const candidates = [
+    session.lastTurnAt,
+    session.latestTurn?.endedAt,
+    session.latestTurn?.startedAt,
+    session.turns?.[0]?.endedAt,
+    session.turns?.[0]?.startedAt,
+    session.updatedAt
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c > 0) return c
+  }
+  return 0
+}
+
+/**
+ * "21:43 · 12 分钟前" — absolute local time plus relative age.
+ * Cross-day adds the date ("12月15日 21:43 · 1 天前"); cross-year adds
+ * the year. Replaces the cache-expiry countdown: automatic prefix caches
+ * have no hard TTL, so idle time is a fact, the window was a guess.
+ */
+export function formatLastTurnTime(ts: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '—'
+  const d = new Date(ts)
+  const now = new Date(nowMs)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const sameDay =
+    d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+  const abs = sameDay
+    ? `${hh}:${mm}`
+    : d.getFullYear() === now.getFullYear()
+      ? `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`
+      : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`
+  const diffMs = Math.max(0, nowMs - ts)
+  const diffMin = Math.floor(diffMs / 60_000)
+  let rel: string
+  if (diffMin < 1) rel = '刚刚'
+  else if (diffMin < 60) rel = `${diffMin} 分钟前`
+  else if (diffMin < 60 * 24) {
+    const h = Math.floor(diffMin / 60)
+    const m = diffMin % 60
+    rel = m ? `${h} 小时 ${m} 分钟前` : `${h} 小时前`
   } else {
-    // Full preset without logged reasoning tokens -> preserve exact compact v1.6.0 layout
-    candidates = isCold
-      ? lang === 'en'
-        ? (() => {
-            const turnUnit = turns === 1 ? 'turn' : 'turns'
-            return [
-              `${prefix}${tok} tokens • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-              `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-              `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-              `${prefix}${tok} tok·⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-              `${prefix}${tok} tok·⚠Cold │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
-              `${prefix}${tok}·⚠Cold│${turns}t│${ttftShort}│${tpsTight}`
-            ]
-          })()
-        : [
-            `${prefix}${tok} tokens • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ⚠已过期 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok} tok·⚠已过期 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok}·⚠已过期│${turns}轮│${ttftShort}│${tpsTight}`
-          ]
-      : lang === 'en'
-        ? (() => {
-            const turnUnit = turns === 1 ? 'turn' : 'turns'
-            return [
-              `${prefix}${tok} tokens • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-              `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-              `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-              `${prefix}${tok} tok·${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-              `${prefix}${tok} tok·${cachePct}% cache │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
-              `${prefix}${tok} tok·${cachePct}% │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
-              `${prefix}${tok}·${cachePct}%│${turns}t│${ttftShort}│${tpsTight}`
-            ]
-          })()
-        : [
-            `${prefix}${tok} tokens • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok} tok·${cachePct}%缓存 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok}·${cachePct}%│${turns}轮│${ttftShort}│${tpsTight}`
-          ]
+    rel = `${Math.floor(diffMin / (60 * 24))} 天前`
   }
-
-  for (const candidate of candidates) {
-    if (candidate.length <= STATUS_BAR_TEXT_MAX_LEN) return candidate
-  }
-  return clampStatusBarText(candidates[candidates.length - 1])
+  return rel === '刚刚' ? `${abs} · 刚刚` : `${abs} · ${rel}`
 }

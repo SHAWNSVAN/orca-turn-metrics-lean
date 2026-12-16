@@ -26,47 +26,8 @@ export function defaultPiSessionsRoot(homeDir = defaultHomeDir(), override?: str
   return path.join(homeDir, '.pi', 'agent', 'sessions')
 }
 
-export function defaultOmpSessionsRoots(homeDir = defaultHomeDir()): string[] {
-  const roots: string[] = []
-  const envDir = (process.env.OMP_CODING_AGENT_DIR ?? '').trim()
-  if (envDir) {
-    roots.push(path.basename(envDir).toLowerCase() === 'sessions' ? envDir : path.join(envDir, 'sessions'))
-  }
-  roots.push(path.join(homeDir, '.omp', 'agent', 'sessions'))
-  const xdg = (process.env.XDG_DATA_HOME ?? '').trim()
-  if (xdg) roots.push(path.join(xdg, 'omp', 'agent', 'sessions'))
-  if (process.platform === 'linux' || process.platform === 'darwin') {
-    roots.push(path.join(homeDir, '.local', 'share', 'omp', 'agent', 'sessions'))
-  }
-  return [...new Set(roots)]
-}
 
-export function defaultPrimeAgentSessionsRoots(homeDir = defaultHomeDir()): string[] {
-  const roots: string[] = []
-  const envSess = (
-    process.env.PRIME_AGENT_SESSION_DIR ??
-    process.env.PRIME_AGENT_CODING_AGENT_SESSION_DIR ??
-    ''
-  ).trim()
-  if (envSess) roots.push(envSess)
-  const envDir = (process.env.PRIME_AGENT_CODING_AGENT_DIR ?? '').trim()
-  if (envDir) {
-    roots.push(path.basename(envDir).toLowerCase() === 'sessions' ? envDir : path.join(envDir, 'sessions'))
-  }
-  roots.push(path.join(homeDir, '.prime', 'agent', 'sessions'))
-  return [...new Set(roots)]
-}
 
-export function defaultOpenClawSessionsRoots(homeDir = defaultHomeDir()): string[] {
-  const roots: string[] = []
-  const envDir = (process.env.OPENCLAW_STATE_DIR ?? '').trim()
-  if (envDir) {
-    roots.push(path.basename(envDir).toLowerCase() === 'agents' ? envDir : path.join(envDir, 'agents'))
-  }
-  roots.push(path.join(homeDir, '.openclaw', 'agents'))
-  roots.push(path.join(homeDir, '.clawdbot', 'agents'))
-  return [...new Set(roots)]
-}
 
 function firstText(content: unknown): string {
   if (typeof content === 'string') return content.trim()
@@ -231,19 +192,10 @@ function createPiFamilyCache(source: AgentSource, fallbackLabel: string) {
 }
 
 const piCache = createPiFamilyCache('pi', 'pi')
-const ompCache = createPiFamilyCache('omp', 'OMP')
-const primeCache = createPiFamilyCache('prime-agent', 'Prime Agent')
-const openclawCache = createPiFamilyCache('openclaw', 'OpenClaw')
 
 const piDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const ompDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const primeDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const openclawDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 
 const piInternalIdIndex = new InternalFileIdIndex(2048)
-const ompInternalIdIndex = new InternalFileIdIndex(2048)
-const primeInternalIdIndex = new InternalFileIdIndex(2048)
-const openclawInternalIdIndex = new InternalFileIdIndex(2048)
 
 function parsePiFamilyFile(
   cache: IncrementalJsonlCache<PiParseState, SessionMetrics | null>,
@@ -265,17 +217,8 @@ export function parsePiFile(filePath: string, mtimeMs: number): SessionMetrics |
   return parsePiFamilyFile(piCache, piInternalIdIndex, filePath, mtimeMs)
 }
 
-export function parseOmpFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parsePiFamilyFile(ompCache, ompInternalIdIndex, filePath, mtimeMs)
-}
 
-export function parsePrimeAgentFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parsePiFamilyFile(primeCache, primeInternalIdIndex, filePath, mtimeMs)
-}
 
-export function parseOpenClawFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parsePiFamilyFile(openclawCache, openclawInternalIdIndex, filePath, mtimeMs)
-}
 
 export function getPiCacheStats(filePath: string) {
   return piCache.getEntryStats(filePath)
@@ -285,15 +228,6 @@ export function clearPiCache(): void {
   piCache.clear()
   piDiscovery.clear()
   piInternalIdIndex.clear()
-  ompCache.clear()
-  ompDiscovery.clear()
-  ompInternalIdIndex.clear()
-  primeCache.clear()
-  primeDiscovery.clear()
-  primeInternalIdIndex.clear()
-  openclawCache.clear()
-  openclawDiscovery.clear()
-  openclawInternalIdIndex.clear()
 }
 
 function scanPiFamilyRoots(params: {
@@ -361,59 +295,5 @@ export function scanPiSessions(
   })
 }
 
-export function scanOmpSessions(
-  homeDir = defaultHomeDir(),
-  limit = 8,
-  maxAgeMs = 30 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
-): SessionMetrics[] {
-  return scanPiFamilyRoots({
-    prefix: 'omp',
-    roots: defaultOmpSessionsRoots(homeDir),
-    pred: (p) => p.endsWith('.jsonl'),
-    limit,
-    maxAgeMs,
-    priorityIds,
-    discovery: ompDiscovery,
-    idIndex: ompInternalIdIndex,
-    parseFile: parseOmpFile
-  })
-}
 
-export function scanPrimeAgentSessions(
-  homeDir = defaultHomeDir(),
-  limit = 8,
-  maxAgeMs = 30 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
-): SessionMetrics[] {
-  return scanPiFamilyRoots({
-    prefix: 'prime-agent',
-    roots: defaultPrimeAgentSessionsRoots(homeDir),
-    pred: (p) => p.endsWith('.jsonl'),
-    limit,
-    maxAgeMs,
-    priorityIds,
-    discovery: primeDiscovery,
-    idIndex: primeInternalIdIndex,
-    parseFile: parsePrimeAgentFile
-  })
-}
 
-export function scanOpenClawSessions(
-  homeDir = defaultHomeDir(),
-  limit = 8,
-  maxAgeMs = 30 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
-): SessionMetrics[] {
-  return scanPiFamilyRoots({
-    prefix: 'openclaw',
-    roots: defaultOpenClawSessionsRoots(homeDir),
-    pred: (p) => p.endsWith('.jsonl') && p.replace(/\\/g, '/').includes('/sessions/'),
-    limit,
-    maxAgeMs,
-    priorityIds,
-    discovery: openclawDiscovery,
-    idIndex: openclawInternalIdIndex,
-    parseFile: parseOpenClawFile
-  })
-}

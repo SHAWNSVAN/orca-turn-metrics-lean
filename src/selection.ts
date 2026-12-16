@@ -69,6 +69,8 @@ export interface PickSessionResult {
   session: SessionMetrics | null
   followMode: FollowMode
   focusedAgent?: FocusedAgentInfo | null
+  /** Why extra-root sessions exist but were not shown (diagnostics). */
+  fallbackBlockedReason?: string
 }
 
 function asNonEmptyString(v: unknown): string | null {
@@ -98,6 +100,7 @@ export function normalizeAgentHint(agent?: string | null): AgentSource | null {
   if (low === 'jcode') return 'jcode'
   if (low === 'droid' || low === 'factory') return 'droid'
   if (low === 'qwen-code' || low === 'qwen') return 'qwen-code'
+  if (low === 'mcode' || low === 'minimax-code' || low === 'minimax') return 'mcode'
   return null
 }
 
@@ -110,7 +113,10 @@ export function resolveFocusedAgentInfo(rawAgent?: string | null): FocusedAgentI
     id: low,
     name: resolveOrcaAgentDisplayName(low),
     source,
-    hasLocalMetrics: source !== null
+    // Lean build reads only pi/codex/hermes/opencode/mcode logs; every other recognised agent
+    // must report no local metrics so it never borrows another agent's numbers.
+    hasLocalMetrics:
+      source === 'pi' || source === 'codex' || source === 'hermes' || source === 'opencode' || source === 'mcode'
   }
 }
 
@@ -355,9 +361,52 @@ export function pickActiveSession(
   sessions: SessionMetrics[],
   opts: PickSessionOptions
 ): PickSessionResult {
+  const result = pickActiveSessionInner(sessions, opts)
+  if (result.session || !sessions.some((x) => x.originRoot)) return result
+  // Extra-root (WSL) sessions were scanned but not shown: say why, so an
+  // empty panel is diagnosable instead of looking like a scan failure.
+  const entries = opts.exactWorkspaceEntries || []
+  const providers = entries.map((e) => asNonEmptyString(e.provider)).filter(Boolean)
+  const domainAllNonMetrics =
+    entries.length > 0 &&
+    providers.length === entries.length &&
+    !providers.some((pr) => {
+      const src = normalizeAgentHint(pr)
+      return src === 'pi' || src === 'codex' || src === 'hermes' || src === 'opencode' || src === 'mcode'
+    })
+  const reason =
+    result.followMode === 'unsupported-agent'
+      ? '聚焦 agent 无本地用量日志，额外根回退被挡（不借其他会话数字）'
+      : domainAllNonMetrics
+        ? '聚焦工作区记录全为无本地日志 agent，额外根回退被挡'
+        : result.followMode === 'workspace-empty'
+          ? '严格工作区隔离，额外根回退被挡'
+          : '聚焦为空/新对话或聚焦会话尚无日志，未借额外根会话'
+  return { ...result, fallbackBlockedReason: reason }
+}
+
+function pickActiveSessionInner(
+  sessions: SessionMetrics[],
+  opts: PickSessionOptions
+): PickSessionResult {
   if (opts.pinnedKey) {
     const pinned = sessions.find((s) => s.key === opts.pinnedKey)
-    if (pinned) return { session: pinned, followMode: 'pinned' }
+    if (pinned) {
+      // A pin must not stick forever: when the focused hint explicitly
+      // names a different session (user clicked another conversation),
+      // focus wins over the pin. Without this the panel kept showing
+      // the first pinned conversation after switching tabs.
+      const hintIds = [
+        opts.focusedHint?.providerSessionId,
+        opts.focusedHint?.orcaSessionId
+      ].filter((x): x is string => Boolean(x))
+      const hinted = hintIds.length
+        ? findByCandidateIds(sessions, hintIds, normalizeAgentHint(opts.focusedHint?.agent))
+        : null
+      if (!hinted || hinted.key === pinned.key) {
+        return { session: pinned, followMode: 'pinned' }
+      }
+    }
   }
 
   const resolveKnownProviders = (
@@ -379,6 +428,70 @@ export function pickActiveSession(
   }
 
   const matchesFocus = (s: SessionMetrics): boolean => isSessionInFocusedWorkspace(s, opts)
+
+  // Cross-boundary fallback: sessions from extra log roots (e.g. a WSL home
+  // scanned over UNC from Windows) have POSIX cwds that can never match a
+  // Windows focused-workspace path, and the focus hint may never sync to
+  // the WSL workspace. When nothing in the focused workspace matches, show
+  // the most recent extra-root session (panel labels it non-current +
+  // origin root) instead of an empty panel. Local other-workspace sessions
+  // are NOT eligible: anti-hijack isolation for them is unchanged.
+  // Domain evidence about the focused workspace's own sessions: when every
+  // recorded entry is tagged with a no-local-metrics agent (CodeBuddy /
+  // Claude / Cursor ...), the focused workspace is known to belong to that
+  // agent even if no focus hint/tab identified it (e.g. agents.list backed
+  // off) — borrowing an extra-root session would cover its honest no-log
+  // state. When entries are fully tagged and some are lean sources, scope
+  // the borrow to those sources. Untagged/mixed entries keep v9 behaviour.
+  const domainEntries = opts.exactWorkspaceEntries || []
+  const domainProviders = domainEntries
+    .map((e) => asNonEmptyString(e.provider))
+    .filter((p): p is string => Boolean(p))
+  const domainFullyTagged =
+    domainEntries.length > 0 && domainProviders.length === domainEntries.length
+  const leanSources = new Set<AgentSource>(['pi', 'codex', 'hermes', 'opencode', 'mcode'])
+  const domainLeanSources = new Set(
+    domainProviders
+      .map((p) => normalizeAgentHint(p))
+      .filter((s): s is AgentSource => Boolean(s && leanSources.has(s)))
+  )
+  const domainAllNonMetrics = domainFullyTagged && domainLeanSources.size === 0
+  const domainUnsupported = (): PickSessionResult | null =>
+    domainAllNonMetrics
+      ? {
+          session: null,
+          followMode: 'unsupported-agent',
+          focusedAgent: resolveFocusedAgentInfo(domainProviders[0])
+        }
+      : null
+
+  const extraRootFallback = (
+    source?: AgentSource | null,
+    focusedAgent?: FocusedAgentInfo | null
+  ): PickSessionResult | null => {
+    // An explicit source (focus hint / tab provider) is stronger evidence
+    // of the current agent than possibly-stale domain entries; only the
+    // unscoped borrow is constrained by domain evidence.
+    if (!source && domainAllNonMetrics) return null
+    const allowed: Set<AgentSource> | null = source
+      ? new Set([source])
+      : domainFullyTagged && domainLeanSources.size
+        ? domainLeanSources
+        : null
+    const pool = sessions.filter(
+      (x) => x.originRoot && (!allowed || allowed.has(x.source))
+    )
+    if (!pool.length) return null
+    const running = pickMostRecent(pool.filter((x) => x.running))
+    const picked = running || pickMostRecent(pool)
+    return picked
+      ? {
+          session: picked,
+          followMode: 'extra-root-fallback',
+          ...(focusedAgent ? { focusedAgent } : {})
+        }
+      : null
+  }
 
   const evaluateHint = (
     hint: FocusedSessionHint,
@@ -454,7 +567,14 @@ export function pickActiveSession(
         (hint.orcaSessionId || hint.providerSessionId)) ||
       (hintSource !== null && candidateIds.length > 0)
     ) {
-      return { session: null, followMode: 'empty-chat', focusedAgent }
+      return (
+        extraRootFallback(hintSource, focusedAgent) ||
+        (!hintSource ? domainUnsupported() : null) || {
+          session: null,
+          followMode: 'empty-chat',
+          focusedAgent
+        }
+      )
     }
 
     // Focused terminal/agent with a known provider (e.g. `dsh` terminal before sessionId is reported):
@@ -469,7 +589,13 @@ export function pickActiveSession(
       if (recentSame) {
         return { session: recentSame, followMode: 'workspace-recent', focusedAgent }
       }
-      return { session: null, followMode: 'empty-chat', focusedAgent }
+      return (
+        extraRootFallback(hintSource, focusedAgent) || {
+          session: null,
+          followMode: 'empty-chat',
+          focusedAgent
+        }
+      )
     }
     return null
   }
@@ -507,7 +633,21 @@ export function pickActiveSession(
         focusedAgent: tabAgent
       }
     }
-    return { session: null, followMode: 'empty-chat', focusedAgent: tabAgent }
+    // Known brand-new empty chat (provider recorded, no native session yet):
+    // stay honestly empty instead of borrowing the previous extra-root
+    // session. Provider-unknown tabs may be unsynced cross-runtime tabs,
+    // so those keep the v9 fallback.
+    if (opts.activeTabProvider && !(opts.activeTabNativeIds?.length)) {
+      return { session: null, followMode: 'empty-chat', focusedAgent: tabAgent }
+    }
+    return (
+      extraRootFallback(tabSource, tabAgent) ||
+      (!tabSource ? domainUnsupported() : null) || {
+        session: null,
+        followMode: 'empty-chat',
+        focusedAgent: tabAgent
+      }
+    )
   }
 
   // 2.5. Inferred active/sole agent terminal when Orca omits `activeTerminalId` and no chat tab is active.
@@ -559,9 +699,13 @@ export function pickActiveSession(
   const focusedRecent = pickMostRecent(sessions.filter((s) => matchesFocus(s)))
   if (focusedRecent) return { session: focusedRecent, followMode: 'workspace-recent' }
 
-  // 7. Focused workspace has no matching sessions yet: never leak another workspace's metrics.
+  // 7. Focused workspace has no matching sessions: extra-root (WSL) sessions
+  // fall back with a non-current label; local other-workspace metrics never leak.
   if (opts.hasFocusedWorkspace) {
-    return { session: null, followMode: 'empty-chat' }
+    return (
+      extraRootFallback() ||
+      domainUnsupported() || { session: null, followMode: 'empty-chat' }
+    )
   }
 
   // 8. Strict per-workspace isolation (shared-path sibling worktrees without explicit focus flag)

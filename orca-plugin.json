@@ -1,14 +1,11 @@
 {
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "turn-metrics",
-  "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.10.0",
+  "id": "turn-metrics-lean",
+  "name": "对话用量 Lean",
+  "version": "0.13.0",
   "execution": "trusted-worker",
-  "description": "Live status bar & companion panel for per-session tokens, cache hit rate, reasoning share, turns, TTFT & tok/s, with Minimal/Standard/Full/Custom status bar presets, a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 20 local-metrics CLI agents (DeepSeek Harness, Antigravity, Claude Code, Codex, OpenCode/OpenCode 2, ZCode, GitHub Copilot, Gemini CLI, pi, OMP, Prime Agent, OpenClaw, Qoder CLI, Kimi, Muse, Devin, Jcode, Droid, Qwen Code, Hermes) plus strict non-hijacking awareness for all 47 Orca CLIs. 底部状态栏与详情面板实时展示 Token、缓存命中率、思考占比、回合数、TTFT 与 tok/s，支持极简/日常/完整/自定义状态栏档位、DeepSeek Harness 与 20 类本地日志 CLI 读取、全部 47 类 Orca Agent 防串台识别、365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
-  "cover": {
-    "path": "assets/cover.png",
-    "alt": "Turn Metrics v1.10.0: DeepSeek Harness & 20-CLI local token log coverage, strict agent isolation, 365d analytics & CSV export. 对话速率与用量 v1.10.0 预览。"
-  },
+  "description": "当前对话用量（lean 版）：面板只显示当前 pi / codex / hermes / opencode / mcode 会话的 Token、缓存命中率、最后对话时间、回合、TTFT、tok/s 与思考占比，状态栏精简三项、无历史统计。基于 lciop123/orca-turn-metrics v1.10.0（310c12f）裁剪，mcode 适配器为 lean 版新增。",
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
   "engines": {
@@ -20,162 +17,46 @@
     "statusBarItems": [
       {
         "id": "metrics",
-        "text": "0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s",
+        "text": "—",
         "icon": "bar-chart-3",
         "tone": "neutral",
-        "tooltip": "Turn Metrics — Live token usage & speed (click for details)",
-        "command": "turn-metrics.openPanel"
+        "tooltip": "对话用量 Lean（点击展开面板）",
+        "command": "turn-metrics-lean.openPanel"
       }
     ],
     "panels": [
       {
-        "id": "turn-metrics",
-        "title": "Turn Metrics",
+        "id": "turn-metrics-lean",
+        "title": "对话用量",
         "icon": "bar-chart-3",
         "entry": "panel/index.html"
       }
     ],
     "commands": [
       {
-        "id": "turn-metrics.openPanel",
-        "title": "Turn Metrics: Open Panel / 打开对话速率与用量面板"
+        "id": "turn-metrics-lean.openPanel",
+        "title": "对话用量 Lean: 打开面板"
       },
       {
-        "id": "turn-metrics.togglePopover",
-        "title": "Turn Metrics: Toggle Floating Popover / 打开或关闭悬浮详情窗"
+        "id": "turn-metrics-lean.refresh",
+        "title": "对话用量 Lean: 立即刷新"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
       },
       {
-        "id": "turn-metrics.refresh",
-        "title": "Turn Metrics: Refresh Now / 立即刷新对话速率与用量"
+        "on": "workspace.changed"
       }
     ],
     "settings": [
-      {
-        "key": "language",
-        "title": "Language / 界面语言",
-        "description": "UI and status bar language: auto (follow Orca/OS locale), en (English), or zh (简体中文). / 界面与状态栏语言：自动跟随 Orca/系统语言、英文或简体中文。",
-        "type": "string",
-        "enum": [
-          "auto",
-          "zh",
-          "en"
-        ],
-        "default": "auto"
-      },
-      {
-        "key": "panelTheme",
-        "title": "Panel Theme / 面板配色主题",
-        "description": "Color theme for the panel and popover: auto (follow Orca, default), light, or dark. / 详情面板与浮窗配色：自动跟随 Orca、浅色或深色。",
-        "type": "string",
-        "enum": [
-          "auto",
-          "light",
-          "dark"
-        ],
-        "default": "auto"
-      },
-      {
-        "key": "clickOpenMode",
-        "title": "Status Bar Click Behavior / 点击底部状态栏展开方式",
-        "description": "sidebar: toggle Orca's right sidebar panel (default, cross-platform); popover: open a floating window above the status bar (requires Chrome or Edge). / sidebar 为官方右侧边栏（默认），popover 为底栏上方独立悬浮窗。",
-        "type": "string",
-        "enum": [
-          "sidebar",
-          "popover"
-        ],
-        "default": "sidebar"
-      },
-      {
-        "key": "defaultPanelTab",
-        "title": "Default View / 展开后默认显示的视图",
-        "description": "history: open 365-day Usage History overview & heatmap; live: open Live Session turn breakdown. / history 默认显示用量历史与热力图，live 默认显示当前会话明细。",
-        "type": "string",
-        "enum": [
-          "history",
-          "live"
-        ],
-        "default": "history"
-      },
-      {
-        "key": "popoverAutoClose",
-        "title": "Auto-Close Popover on Blur / 浮窗点击外部自动关闭",
-        "description": "Applies when clickOpenMode is popover: automatically close the popover when focus returns to Orca (can be temporarily pinned). / 仅在浮窗模式生效：切走焦点时自动关闭。",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "tokenScope",
-        "title": "Status Bar Token Scope / 状态栏 Tokens 口径",
-        "description": "Choose which tokens & cache rate appear on the status bar: session (cumulative), turn (latest turn), or context (latest context window). / 选择状态栏口径：会话累计、最近回合或当前上下文。",
-        "type": "string",
-        "enum": [
-          "session",
-          "turn",
-          "context"
-        ],
-        "default": "session"
-      },
-      {
-        "key": "statusBarPreset",
-        "title": "Status Bar Display Preset / 状态栏显示档位",
-        "description": "Choose status bar compactness: minimal (speed or token summary only), standard (tokens/cache + TTFT + speed), full (all fields including turns & reasoning ratio, default), or custom (pick any combination of sections below). / 选择状态栏精简度：minimal 极简（仅速率或用量）、standard 日常（不含回合数）、full 完整（默认显示全部指标含推理占比）、custom 自定义（自由组合下方字段）。",
-        "type": "string",
-        "enum": [
-          "minimal",
-          "standard",
-          "full",
-          "custom"
-        ],
-        "default": "full"
-      },
-      {
-        "key": "statusBarSections",
-        "title": "Custom Status Bar Sections / 自定义状态栏显示项",
-        "description": "Comma-separated list of sections shown when statusBarPreset is custom: tokens, cache, reasoning, turns, ttft, speed. / 当档位为 custom 时生效，以逗号分隔选择状态栏要显示的项：tokens, cache, reasoning, turns, ttft, speed。",
-        "type": "string",
-        "default": "tokens,cache,reasoning,turns,ttft,speed"
-      },
-      {
-        "key": "showAgentPrefix",
-        "title": "Show Agent Prefix in Status Bar / 状态栏显示 Agent 前缀",
-        "description": "Prefix status bar metrics with a short agent tag (DSH, AGY, CC, CDX, OC, ZCD, CPL, GEM, pi, OMP, PRM, OCW, QDR, KMI, MUS, DVN, JCD, DRD, QWN, HRM). / 开启后在状态栏前显示简短 Agent 标签。",
-        "type": "boolean",
-        "default": false
-      },
       {
         "key": "pollIntervalSec",
         "title": "Refresh Interval (Seconds) / 后台刷新间隔（秒）",
         "description": "Polling interval in seconds for scanning active sessions (min 2s, default 3s; paired with live events). / 定时扫描间隔（最小 2 秒，默认 3 秒）。",
         "type": "number",
         "default": 3
-      },
-      {
-        "key": "enableCacheExpiryWarning",
-        "title": "Enable Cache Expiry Warning / 开启缓存过期预警",
-        "description": "Show cache freshness countdown, recompute cost estimate, /compact suggestion, status bar cold alert, and turn cache-miss badges (default on). / 开启后展示缓存保鲜倒计时、过期重算估算、/compact 建议、状态栏过期预警与回合缓存失效标记（默认开启）。",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "cacheTtlMinutes",
-        "title": "Prompt Cache Window (Minutes, 0 = Auto) / 提示词缓存保鲜窗口（分钟，0 = 自动）",
-        "description": "Estimated prompt cache window in minutes (default 0 = Auto by model/provider: DeepSeek 60m, Gemini 10m, Claude/OpenAI/Qwen/GLM/Kimi/Grok/Doubao/MiniMax/Mistral/Nova/Llama 5m, with agent fallback; set 1–1440 for a custom window). / 提示词缓存保鲜窗口（默认 0 = 按模型/厂家自动：DeepSeek 60 分钟，Gemini 10 分钟，Claude/OpenAI/Qwen/GLM/Kimi/Grok/豆包/MiniMax/Mistral/Nova/Llama 5 分钟，未知模型按 Agent 兜底；填 1–1440 为自定义分钟数）。",
-        "type": "number",
-        "default": 0
-      },
-      {
-        "key": "compactRecommendK",
-        "title": "/compact Alert Threshold (k Tokens) / 建议压缩提醒阈值（k Tokens）",
-        "description": "Context size threshold in thousands of tokens (default 120 = 120k, range 0–2000) to suggest /compact or a new chat when cache is expiring or expired. Set 0 to disable the suggestion banner. / 当缓存快过期或可能已过期时，上下文达到该阈值（单位 k，默认 120 即 120k，范围 0–2000）则提示执行 /compact 或新开会话；设为 0 关闭建议条。",
-        "type": "number",
-        "default": 120
-      },
-      {
-        "key": "opencodeDbPath",
-        "title": "OpenCode Database Path (Optional) / OpenCode 数据库路径（可选）",
-        "description": "Leave empty to read ~/.local/share/opencode/opencode.db by default. / 留空默认读取 ~/.local/share/opencode/opencode.db。",
-        "type": "string",
-        "default": ""
       },
       {
         "key": "piSessionsPath",
@@ -185,53 +66,8 @@
         "default": ""
       },
       {
-        "key": "hermesStatePath",
-        "title": "Hermes Agent Data Path (Optional) / Hermes Agent 数据路径（可选）",
-        "description": "Leave empty to auto-scan HERMES_HOME, ~/.hermes/state.db (including profiles), and legacy sessions/. / 留空默认自动扫描 HERMES_HOME、~/.hermes/state.db 及历史会话目录。",
-        "type": "string",
-        "default": ""
-      },
-      {
-        "key": "dshSessionsPath",
-        "title": "DeepSeek Harness Sessions Path (Optional) / DeepSeek Harness 会话目录（可选）",
-        "description": "Leave empty to auto-scan DSH_SESSIONS_DIR, DSH_HOME/sessions, and ~/.dsh/sessions. / 留空默认自动扫描 DSH_SESSIONS_DIR、DSH_HOME/sessions 与 ~/.dsh/sessions。",
-        "type": "string",
-        "default": ""
-      },
-      {
-        "key": "zcodeDbPath",
-        "title": "ZCode Database Path (Optional) / ZCode 数据库路径（可选）",
-        "description": "Leave empty to auto-scan ZCODE_DB_PATH and ~/.zcode/cli/db/db.sqlite. / 留空默认自动扫描 ZCODE_DB_PATH 与 ~/.zcode/cli/db/db.sqlite。",
-        "type": "string",
-        "default": ""
-      },
-      {
-        "key": "enableAntigravity",
-        "title": "Enable Antigravity / 启用 Antigravity",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableClaude",
-        "title": "Enable Claude Code / 启用 Claude Code",
-        "type": "boolean",
-        "default": true
-      },
-      {
         "key": "enableCodex",
         "title": "Enable Codex / 启用 Codex",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableOpenCode",
-        "title": "Enable OpenCode / 启用 OpenCode",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableGemini",
-        "title": "Enable Gemini CLI / 启用 Gemini CLI",
         "type": "boolean",
         "default": true
       },
@@ -242,96 +78,25 @@
         "default": true
       },
       {
-        "key": "enableHermes",
-        "title": "Enable Hermes Agent / 启用 Hermes Agent",
+        "key": "extraHomeRoots",
+        "title": "Extra Log Home Roots / 额外日志根目录",
+        "description": "Comma-separated extra home directories to scan for agent logs, e.g. a WSL home from Windows: \\\\wsl.localhost\\Ubuntu\\home\\<user> (or \\\\wsl$\\Ubuntu\\home\\<user>). Scanned at most every 15s; missing paths are skipped silently. / 逗号分隔的额外 home 目录，如在 Windows 侧扫 WSL 的 home：\\\\wsl.localhost\\Ubuntu\\home\\<user>。最多每 15 秒扫一次，路径不存在静默跳过。 In the settings UI type it exactly as shown (two leading backslashes, single elsewhere); only hand-edited settings.json needs JSON escaping. After reinstalling/upgrading, confirm this value is still present. / 在设置 UI 里照示例原样填（开头两个反斜杠、其余单个）；只有手写 settings.json 才需要 JSON 转义。重装/升级后请确认该值还在。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "enableMagpieAttribution",
+        "title": "Magpie Served Attribution / magpie 后端归因",
+        "description": "Read magpie routing logs to show the real served model behind routing aliases (group/executor -> provider/model) and flag backend switches/fallback retries (default on; silent when no log). / 读取 magpie routing 日志显示别名背后的实际后端模型，并标注换后端/兜底重试（默认开；无日志时静默）。",
         "type": "boolean",
         "default": true
       },
       {
-        "key": "enableDsh",
-        "title": "Enable DeepSeek Harness (dsh) / 启用 DeepSeek Harness (dsh)",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableZcode",
-        "title": "Enable ZCode / 启用 ZCode",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableCopilot",
-        "title": "Enable GitHub Copilot CLI / 启用 GitHub Copilot CLI",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableOmp",
-        "title": "Enable OMP / 启用 OMP",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enablePrimeAgent",
-        "title": "Enable Prime Agent / 启用 Prime Agent",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableOpenClaw",
-        "title": "Enable OpenClaw / 启用 OpenClaw",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableQoder",
-        "title": "Enable Qoder CLI / 启用 Qoder CLI",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableKimi",
-        "title": "Enable Kimi Code / 启用 Kimi Code",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableMuse",
-        "title": "Enable Muse / 启用 Muse",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableDevin",
-        "title": "Enable Devin CLI / 启用 Devin CLI",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableJcode",
-        "title": "Enable Jcode / 启用 Jcode",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableDroid",
-        "title": "Enable Factory Droid / 启用 Factory Droid",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "enableQwenCode",
-        "title": "Enable Qwen Code / 启用 Qwen Code",
-        "type": "boolean",
-        "default": true
-      }
-    ],
-    "events": [
-      {
-        "on": "agent.status.changed"
-      },
-      {
-        "on": "workspace.changed"
+        "key": "magpieRoutingDir",
+        "title": "Magpie Routing Log Dir (Optional) / magpie routing 日志目录（可选）",
+        "description": "Leave empty to auto-scan ~/.config/magpie/routing plus extra home roots. / 留空自动扫 ~/.config/magpie/routing 与额外日志根目录下的同相对路径。",
+        "type": "string",
+        "default": ""
       }
     ]
   },
@@ -347,9 +112,6 @@
     },
     {
       "kind": "agent:read"
-    },
-    {
-      "kind": "history:read"
     }
   ]
 }
