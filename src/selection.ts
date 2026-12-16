@@ -1,4 +1,4 @@
-import { isPathInside } from './adapters/common.ts'
+import { normFsPath } from './adapters/common.ts'
 import { normalizeNativeIdVariants } from './orca-domain.ts'
 import {
   resolveOrcaAgentDisplayName,
@@ -75,6 +75,30 @@ export interface PickSessionResult {
 
 function asNonEmptyString(v: unknown): string | null {
   return typeof v === 'string' && v.trim() ? v.trim() : null
+}
+
+/**
+ * Canonical workspace path for focused-vs-cwd comparison. Windows plugin
+ * sees WSL workspaces as UNC paths (`\\wsl.localhost\Ubuntu\home\user\proj`)
+ * while WSL session logs carry POSIX cwds (`/home/user/proj`); map the WSL
+ * UNC form (and //wsl$/Distro/...) back to its POSIX path so the focused
+ * workspace's own session matches instead of falling into cross-project
+ * extra-root fallback.
+ */
+function comparableWorkspacePath(p?: string | null): string {
+  const norm = normFsPath(p)
+  if (!norm) return ''
+  const wslUnc = /^\/\/(?:wsl\.localhost|wsl\$)\/[^/]+(\/.*)?$/.exec(norm)
+  if (wslUnc) return (wslUnc[1] || '/').replace(/\/+$/, '') || '/'
+  return norm
+}
+
+function isComparablePathInside(target?: string | null, root?: string | null): boolean {
+  const t = comparableWorkspacePath(target)
+  const r = comparableWorkspacePath(root)
+  if (!t || !r) return false
+  if (r === '/') return t.startsWith('/')
+  return t === r || t.startsWith(`${r}/`)
 }
 
 export function normalizeAgentHint(agent?: string | null): AgentSource | null {
@@ -277,7 +301,10 @@ export function isSessionInFocusedWorkspace(
   if (opts.strictWorkspaceIsolation) return false
   if (isOwnedByOtherWorkspace(session, opts.otherWorkspaceNativeIds)) return false
   if (opts.focusedPath && session.cwd) {
-    return isPathInside(session.cwd, opts.focusedPath) || isPathInside(opts.focusedPath, session.cwd)
+    return (
+      isComparablePathInside(session.cwd, opts.focusedPath) ||
+      isComparablePathInside(opts.focusedPath, session.cwd)
+    )
   }
   return false
 }

@@ -121,6 +121,27 @@ export function workspaceLookupKeys(workspaceId?: string | null): string[] {
   return [...keys]
 }
 
+/**
+ * Extract the filesystem path embedded in an Orca workspace id when present:
+ * `repoUuid::/home/user/proj`, `repoUuid::/home/user/proj::workspace:<uuid>`,
+ * or `repoUuid::C:\\path`. Returns undefined for opaque ids (`folder:<uuid>`,
+ * `wt2:local:<uuid>`, plain uuids). Used as focused-path fallback when the
+ * host's workspace.readContext/list omits a WSL workspace's path.
+ */
+export function workspacePathFromId(workspaceId?: string | null): string | undefined {
+  const trimmed = typeof workspaceId === 'string' ? workspaceId.trim() : ''
+  if (!trimmed) return undefined
+  const parts = trimmed.split('::')
+  for (let i = parts.length - 1; i >= 1; i--) {
+    const seg = parts[i].trim()
+    if (!seg) continue
+    if (seg.startsWith('/')) return seg
+    if (/^[a-zA-Z]:[\\/]/.test(seg)) return seg
+    if (seg.startsWith('\\\\')) return seg
+  }
+  return undefined
+}
+
 function dbSig(dbPath: string): string {
   const mainSt = statSafe(dbPath)
   if (!mainSt) return ''

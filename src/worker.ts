@@ -17,7 +17,8 @@ import {
   mergeSessionNames,
   normalizeNativeIdVariants,
   resolveWorkspaceDomainMatch,
-  workspaceLookupKeys
+  workspaceLookupKeys,
+  workspacePathFromId
 } from './orca-domain.ts'
 import {
   normalizeLanguage,
@@ -631,7 +632,7 @@ export default function activate(orca: OrcaWorkerApi): void {
                 ? (ctx as any).cwd
                 : typeof (ctx as any).workspacePath === 'string'
                   ? (ctx as any).workspacePath
-                  : undefined
+                  : workspacePathFromId(ctx.workspaceId)
         }
         if (Array.isArray((ctx as any).terminals)) {
           ctxTerminals = ((ctx as any).terminals as unknown[])
@@ -672,6 +673,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           const match = wsList.workspaces.find((w) => w.id === focusedWorkspace?.id)
           if (match) {
             if (match.path) focusedWorkspace.path = match.path
+            else if (!focusedWorkspace.path) {
+              focusedWorkspace.path = workspacePathFromId(match.id) ?? workspacePathFromId(focusedWorkspace.id)
+            }
             if (!focusedWorkspace.name) focusedWorkspace.name = match.project || match.name
             if (!focusedWorkspace.branch && match.branch) focusedWorkspace.branch = match.branch
             const normMatchPath = normFsPath(match.path)
