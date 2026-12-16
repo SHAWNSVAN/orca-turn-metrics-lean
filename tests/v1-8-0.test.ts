@@ -1364,7 +1364,7 @@ test('v1.8.0 manifest keeps strictly unchanged read-only capabilities and status
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'))
 
   assert.equal(manifest.version, pkg.version)
-  assert.match(manifest.version, /^1\.(?:8|9)\.\d+$/)
+  assert.match(manifest.version, /^1\.(?:8|9|10)\.\d+$/)
   const capKinds = (manifest.capabilities || []).map((c: any) => c.kind).sort()
   assert.deepEqual(capKinds, [
     'agent:read',

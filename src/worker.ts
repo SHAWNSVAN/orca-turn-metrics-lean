@@ -117,6 +117,8 @@ function defaultConfig(): PluginConfig {
     opencodeDbPath: '',
     piSessionsPath: '',
     hermesStatePath: '',
+    dshSessionsPath: '',
+    zcodeDbPath: '',
     enabledSources: {
       antigravity: true,
       claude: true,
@@ -124,7 +126,20 @@ function defaultConfig(): PluginConfig {
       opencode: true,
       gemini: true,
       pi: true,
-      hermes: true
+      hermes: true,
+      dsh: true,
+      zcode: true,
+      copilot: true,
+      omp: true,
+      'prime-agent': true,
+      openclaw: true,
+      qoder: true,
+      kimi: true,
+      muse: true,
+      devin: true,
+      jcode: true,
+      droid: true,
+      'qwen-code': true
     }
   }
 }
@@ -354,6 +369,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
         piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
         hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
+        dshSessionsPath: typeof s.dshSessionsPath === 'string' ? s.dshSessionsPath : '',
+        zcodeDbPath: typeof s.zcodeDbPath === 'string' ? s.zcodeDbPath : '',
         enabledSources: {
           antigravity: s.enableAntigravity !== false,
           claude: s.enableClaude !== false,
@@ -361,7 +378,20 @@ export default function activate(orca: OrcaWorkerApi): void {
           opencode: s.enableOpenCode !== false,
           gemini: s.enableGemini !== false,
           pi: s.enablePi !== false,
-          hermes: s.enableHermes !== false
+          hermes: s.enableHermes !== false,
+          dsh: s.enableDsh !== false,
+          zcode: s.enableZcode !== false,
+          copilot: s.enableCopilot !== false,
+          omp: s.enableOmp !== false,
+          'prime-agent': s.enablePrimeAgent !== false,
+          openclaw: s.enableOpenClaw !== false,
+          qoder: s.enableQoder !== false,
+          kimi: s.enableKimi !== false,
+          muse: s.enableMuse !== false,
+          devin: s.enableDevin !== false,
+          jcode: s.enableJcode !== false,
+          droid: s.enableDroid !== false,
+          'qwen-code': s.enableQwenCode !== false
         }
       }
       return true
@@ -515,9 +545,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       return found
     }
 
-    const activeTabSource: AgentSource | 'ambiguous' | null =
-      normalizeAgentHint(params.activeTabProvider) ??
-      resolveIdsProvider([...params.activeTabNativeIds, params.activeTabOrcaSessionId])
+    const hasUnsupportedRawProvider = (raw?: string | null): boolean => {
+      const clean = typeof raw === 'string' ? raw.trim() : ''
+      return Boolean(clean && !normalizeAgentHint(clean))
+    }
+
+    const activeTabUnsupported = hasUnsupportedRawProvider(params.activeTabProvider)
+    const activeTabSource: AgentSource | 'ambiguous' | null = activeTabUnsupported
+      ? null
+      : normalizeAgentHint(params.activeTabProvider) ??
+        resolveIdsProvider([...params.activeTabNativeIds, params.activeTabOrcaSessionId])
 
     // 2. Focused session hint (provider-scoped when known across focusedHint, terminal, tab, or host feeds).
     if (params.focusedHint) {
@@ -529,38 +566,45 @@ export default function activate(orca: OrcaWorkerApi): void {
           params.focusedHint.orcaSessionId.trim().toLowerCase() ===
             params.activeTabOrcaSessionId.trim().toLowerCase()
       )
-      const hintSource: AgentSource | 'ambiguous' | null =
-        normalizeAgentHint(params.focusedHint.agent) ??
-        (termId ? params.terminalProviderMap.get(termId) ?? null : null) ??
-        (sameActiveTab ? activeTabSource : null) ??
-        resolveIdsProvider([
-          params.focusedHint.providerSessionId,
-          termSessId,
-          params.focusedHint.orcaSessionId
-        ])
-      addScoped(params.focusedHint.providerSessionId, hintSource)
-      if (termSessId) {
-        addScoped(termSessId, hintSource)
-      }
-      if (sameActiveTab) {
-        for (const id of params.activeTabNativeIds) {
-          addScoped(id, hintSource ?? activeTabSource)
+      const focusedUnsupported =
+        hasUnsupportedRawProvider(params.focusedHint.agent) || (sameActiveTab && activeTabUnsupported)
+      if (!focusedUnsupported) {
+        const hintSource: AgentSource | 'ambiguous' | null =
+          normalizeAgentHint(params.focusedHint.agent) ??
+          (termId ? params.terminalProviderMap.get(termId) ?? null : null) ??
+          (sameActiveTab ? activeTabSource : null) ??
+          resolveIdsProvider([
+            params.focusedHint.providerSessionId,
+            termSessId,
+            params.focusedHint.orcaSessionId
+          ])
+        addScoped(params.focusedHint.providerSessionId, hintSource)
+        if (termSessId) {
+          addScoped(termSessId, hintSource)
         }
+        if (sameActiveTab) {
+          for (const id of params.activeTabNativeIds) {
+            addScoped(id, hintSource ?? activeTabSource)
+          }
+        }
+        addScoped(params.focusedHint.orcaSessionId, hintSource)
       }
-      addScoped(params.focusedHint.orcaSessionId, hintSource)
     }
 
     // 3. Active chat tab native IDs (provider-scoped when domain record knows provider).
-    for (const id of params.activeTabNativeIds) addScoped(id, activeTabSource)
-    addScoped(params.activeTabOrcaSessionId, activeTabSource)
+    if (!activeTabUnsupported) {
+      for (const id of params.activeTabNativeIds) addScoped(id, activeTabSource)
+      addScoped(params.activeTabOrcaSessionId, activeTabSource)
+    }
 
     // 4. Last agent.status.changed event for this workspace.
     if (params.lastEventSession) {
       addScoped(params.lastEventSession.sessionId, params.lastEventSession.source)
     }
 
-    // 5. Focused workspace domain entries (bounded).
+    // 5. Focused workspace domain entries (bounded); skip entries explicitly tagged with a non-metrics provider.
     for (const entry of params.workspaceNativeEntries.slice(0, 16)) {
+      if (hasUnsupportedRawProvider(entry.provider)) continue
       addScoped(entry.id, normalizeAgentHint(entry.provider))
     }
 
@@ -608,6 +652,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     workspaceSessionPrefixes: ScopedPrefixBucket
     terminalSessionMap: Map<string, string>
     terminalProviderMap: Map<string, AgentSource>
+    terminalRawProviderMap: Map<string, string>
     knownProviderByVariant: Map<string, AgentSource | 'ambiguous'>
     workingEntries: Array<{ id: string; source: AgentSource | null }>
     isSharedPathWorkspace: boolean
@@ -619,6 +664,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const workspaceSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const terminalSessionMap = new Map<string, string>()
     const terminalProviderMap = new Map<string, AgentSource>()
+    const terminalRawProviderMap = new Map<string, string>()
     const workingEntries: Array<{ id: string; source: AgentSource | null }> = []
     const seenWorkingEntry = new Set<string>()
     const addWorkingEntry = (id?: string | null, source?: AgentSource | null) => {
@@ -636,6 +682,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       terminalId?: string
       sessionId?: string
       state?: string
+      rawAgent?: string
       source: AgentSource | null
     }> = []
     const rawRuntimeSessions: Array<{
@@ -643,6 +690,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       inFocused: boolean
       inExplicitFocusedWs: boolean
       running: boolean
+      rawAgent?: string
       source: AgentSource | null
     }> = []
 
@@ -698,6 +746,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             terminalId: a.terminalId,
             sessionId: a.sessionId,
             state: a.state,
+            rawAgent: agentRaw?.trim() || undefined,
             source: normalizeAgentHint(agentRaw)
           })
         }
@@ -729,6 +778,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             inFocused,
             inExplicitFocusedWs,
             running: Boolean(s.running),
+            rawAgent: sessAgentRaw?.trim() || undefined,
             source: normalizeAgentHint(sessAgentRaw)
           })
         }
@@ -794,6 +844,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     for (const a of rawAgents) {
+      if (a.terminalId && a.rawAgent) {
+        terminalRawProviderMap.set(a.terminalId, a.rawAgent)
+      }
+      // If Orca explicitly tagged this terminal with an agent that has no local token-log adapter,
+      // never put its ID into unscoped `any` buckets where another agent could hijack it.
+      if (a.rawAgent && !a.source) {
+        if (a.terminalId && a.sessionId) {
+          terminalSessionMap.set(a.terminalId, a.sessionId)
+        }
+        continue
+      }
       const resolvedSource = resolveReconciledSource(a.source, a.sessionId)
       if (a.terminalId && a.sessionId) {
         terminalSessionMap.set(a.terminalId, a.sessionId)
@@ -818,6 +879,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     for (const s of rawRuntimeSessions) {
+      if (s.rawAgent && !s.source) continue
       const resolvedSource = resolveReconciledSource(s.source, s.sessionId)
       if (resolvedSource === 'ambiguous') continue
       if (s.sessionId) {
@@ -843,6 +905,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaceSessionPrefixes,
       terminalSessionMap,
       terminalProviderMap,
+      terminalRawProviderMap,
       knownProviderByVariant,
       workingEntries,
       isSharedPathWorkspace
@@ -940,7 +1003,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.focusedWorkspace?.name,
       state.resolvedLanguage,
       state.cacheHealth,
-      state.valueDisplayMode === 'tokens-only'
+      state.valueDisplayMode === 'tokens-only',
+      state.focusedAgent
     )
     const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
@@ -991,7 +1055,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       resolvedLanguage,
       cacheHealth,
       config.statusBarPreset,
-      config.statusBarSections
+      config.statusBarSections,
+      lastState.focusedAgent
     )
     const statusBarTone = computeTone(lastState.active, cacheHealth)
     const nextState: MetricsStatePayload = {
@@ -1040,6 +1105,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           workspaceSessionPrefixes,
           terminalSessionMap,
           terminalProviderMap,
+          terminalRawProviderMap,
           knownProviderByVariant,
           workingEntries,
           isSharedPathWorkspace
@@ -1097,7 +1163,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           otherWorkspaceNativeIds: domainMatch.otherWorkspaceNativeIds,
           strictWorkspaceIsolation
         }
-        const { session: active, followMode } = pickActiveSession(sessions, {
+        const { session: active, followMode, focusedAgent } = pickActiveSession(sessions, {
           pinnedKey,
           ...focusScopeOpts,
           hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
@@ -1107,6 +1173,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           focusedHint,
           terminalSessionMap,
           terminalProviderMap,
+          terminalRawProviderMap,
           knownProviderByVariant,
           lastEventSessionId,
           lastEventSource: lastEventEntry?.source ?? null
@@ -1133,7 +1200,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           resolvedLanguage,
           cacheHealth,
           liveConfig.statusBarPreset,
-          liveConfig.statusBarSections
+          liveConfig.statusBarSections,
+          focusedAgent
         )
         const statusBarTone = computeTone(active, cacheHealth)
 
@@ -1146,6 +1214,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           selectedKey: active?.key || null,
           pinnedKey,
           followMode,
+          ...(focusedAgent ? { focusedAgent } : {}),
           active,
           cacheHealth,
           sessions: displaySessions,
@@ -1280,7 +1349,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.resolvedLanguage,
       cacheHealth,
       state.config.statusBarPreset,
-      state.config.statusBarSections
+      state.config.statusBarSections,
+      state.focusedAgent
     )
     const statusBarTone = computeTone(state.active, cacheHealth)
     return {
@@ -1748,14 +1818,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.events.on('agent.status.changed', (payload) => {
       const wsKey = payload?.workspaceListId || payload?.workspaceId || null
       if (wsKey && payload?.sessionId) {
-        const evSource = normalizeAgentHint(
+        const rawEvAgent =
           typeof (payload as any)?.agent === 'string'
-            ? (payload as any).agent
+            ? (payload as any).agent.trim()
             : typeof (payload as any)?.provider === 'string'
-              ? (payload as any).provider
-              : undefined
-        )
-        lastEventSessionByWorkspace.set(wsKey, { sessionId: payload.sessionId, source: evSource })
+              ? (payload as any).provider.trim()
+              : ''
+        const evSource = normalizeAgentHint(rawEvAgent || undefined)
+        // Skip storing explicitly non-metrics providers as unscoped events
+        if (!rawEvAgent || evSource) {
+          lastEventSessionByWorkspace.set(wsKey, { sessionId: payload.sessionId, source: evSource })
+        }
       }
       scheduleDebouncedRefresh(180)
     }),

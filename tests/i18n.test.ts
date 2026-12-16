@@ -303,7 +303,20 @@ test('worker setLanguage and reportHostLocale RPCs sync settings, status bar, an
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const postedEvents: Array<{ event: string; payload: any }> = []
@@ -905,7 +918,20 @@ test('worker statusBar.update enforces Orca 64/256 host limits, switches to Engl
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const settingsListeners: Array<() => void> = []

@@ -37,9 +37,39 @@ const opencodeDbCache = new LruCache<
 
 export function defaultOpenCodeDbPath(homeDir = defaultHomeDir(), override?: string): string {
   if (override && override.trim()) return override.trim()
+  const envDb = (process.env.OPENCODE_DB ?? '').trim()
+  if (envDb) return envDb
   const dataHome = (process.env.XDG_DATA_HOME ?? '').trim()
   const base = dataHome || path.join(homeDir, '.local', 'share')
   return path.join(base, 'opencode', 'opencode.db')
+}
+
+function discoverOpenCodeDbPaths(homeDir: string, dbOverride?: string): string[] {
+  const primary = defaultOpenCodeDbPath(homeDir, dbOverride)
+  if (dbOverride && dbOverride.trim()) return [primary]
+  const dir = path.dirname(primary)
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (p: string) => {
+    const k = exactFsKey(p)
+    if (!seen.has(k) && statSafe(p)?.isFile()) {
+      seen.add(k)
+      out.push(p)
+    }
+  }
+  add(primary)
+  try {
+    if (fs.existsSync(dir)) {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.isFile() && /^opencode(?:-[A-Za-z0-9_.-]+)?\.db$/i.test(ent.name)) {
+          add(path.join(dir, ent.name))
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return out
 }
 
 interface OcSessionRow {
@@ -79,7 +109,27 @@ export function scanOpenCodeSessions(
   maxAgeMs = 14 * 86_400_000,
   priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
-  const dbPath = defaultOpenCodeDbPath(homeDir, dbOverride)
+  const dbPaths = discoverOpenCodeDbPaths(homeDir, dbOverride)
+  if (!dbPaths.length) return []
+  if (dbPaths.length === 1) {
+    return scanSingleOpenCodeDb(dbPaths[0], limit, maxAgeMs, priorityIds)
+  }
+  const byKey = new Map<string, SessionMetrics>()
+  for (const dbPath of dbPaths) {
+    for (const s of scanSingleOpenCodeDb(dbPath, limit, maxAgeMs, priorityIds)) {
+      const prev = byKey.get(s.key)
+      if (!prev || s.updatedAt > prev.updatedAt) byKey.set(s.key, s)
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, Math.max(limit, byKey.size))
+}
+
+function scanSingleOpenCodeDb(
+  dbPath: string,
+  limit = 8,
+  maxAgeMs = 14 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
+): SessionMetrics[] {
   const mainSt = statSafe(dbPath)
   if (!mainSt || !mainSt.isFile()) return []
 

@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "execution": "trusted-worker",
-  "description": "Live status bar & companion panel for per-session tokens, cache hit rate, reasoning share, turns, TTFT & tok/s, with Minimal/Standard/Full/Custom status bar presets, a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 7 agents (Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, pi, Hermes). 底部状态栏与详情面板实时展示 Token、缓存命中率、思考占比、回合数、TTFT 与 tok/s，支持极简/日常/完整/自定义状态栏档位、365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
+  "description": "Live status bar & companion panel for per-session tokens, cache hit rate, reasoning share, turns, TTFT & tok/s, with Minimal/Standard/Full/Custom status bar presets, a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 20 local-metrics CLI agents (DeepSeek Harness, Antigravity, Claude Code, Codex, OpenCode/OpenCode 2, ZCode, GitHub Copilot, Gemini CLI, pi, OMP, Prime Agent, OpenClaw, Qoder CLI, Kimi, Muse, Devin, Jcode, Droid, Qwen Code, Hermes) plus strict non-hijacking awareness for all 47 Orca CLIs. 底部状态栏与详情面板实时展示 Token、缓存命中率、思考占比、回合数、TTFT 与 tok/s，支持极简/日常/完整/自定义状态栏档位、DeepSeek Harness 与 20 类本地日志 CLI 读取、全部 47 类 Orca Agent 防串台识别、365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Turn Metrics v1.9.0: accurate per-day/per-model 365d analytics, Tokens Only mode, pricing coverage & reconciled CSV export. 对话速率与用量 v1.9.0 预览。"
+    "alt": "Turn Metrics v1.10.0: DeepSeek Harness & 20-CLI local token log coverage, strict agent isolation, 365d analytics & CSV export. 对话速率与用量 v1.10.0 预览。"
   },
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
@@ -138,7 +138,7 @@
       {
         "key": "showAgentPrefix",
         "title": "Show Agent Prefix in Status Bar / 状态栏显示 Agent 前缀",
-        "description": "Prefix status bar metrics with a short agent tag (AGY, CC, CDX, OC, GEM, pi, HRM). / 开启后在状态栏前显示简短 Agent 标签。",
+        "description": "Prefix status bar metrics with a short agent tag (DSH, AGY, CC, CDX, OC, ZCD, CPL, GEM, pi, OMP, PRM, OCW, QDR, KMI, MUS, DVN, JCD, DRD, QWN, HRM). / 开启后在状态栏前显示简短 Agent 标签。",
         "type": "boolean",
         "default": false
       },
@@ -192,6 +192,20 @@
         "default": ""
       },
       {
+        "key": "dshSessionsPath",
+        "title": "DeepSeek Harness Sessions Path (Optional) / DeepSeek Harness 会话目录（可选）",
+        "description": "Leave empty to auto-scan DSH_SESSIONS_DIR, DSH_HOME/sessions, and ~/.dsh/sessions. / 留空默认自动扫描 DSH_SESSIONS_DIR、DSH_HOME/sessions 与 ~/.dsh/sessions。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "zcodeDbPath",
+        "title": "ZCode Database Path (Optional) / ZCode 数据库路径（可选）",
+        "description": "Leave empty to auto-scan ZCODE_DB_PATH and ~/.zcode/cli/db/db.sqlite. / 留空默认自动扫描 ZCODE_DB_PATH 与 ~/.zcode/cli/db/db.sqlite。",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "enableAntigravity",
         "title": "Enable Antigravity / 启用 Antigravity",
         "type": "boolean",
@@ -230,6 +244,84 @@
       {
         "key": "enableHermes",
         "title": "Enable Hermes Agent / 启用 Hermes Agent",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableDsh",
+        "title": "Enable DeepSeek Harness (dsh) / 启用 DeepSeek Harness (dsh)",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableZcode",
+        "title": "Enable ZCode / 启用 ZCode",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableCopilot",
+        "title": "Enable GitHub Copilot CLI / 启用 GitHub Copilot CLI",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableOmp",
+        "title": "Enable OMP / 启用 OMP",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enablePrimeAgent",
+        "title": "Enable Prime Agent / 启用 Prime Agent",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableOpenClaw",
+        "title": "Enable OpenClaw / 启用 OpenClaw",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableQoder",
+        "title": "Enable Qoder CLI / 启用 Qoder CLI",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableKimi",
+        "title": "Enable Kimi Code / 启用 Kimi Code",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableMuse",
+        "title": "Enable Muse / 启用 Muse",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableDevin",
+        "title": "Enable Devin CLI / 启用 Devin CLI",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableJcode",
+        "title": "Enable Jcode / 启用 Jcode",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableDroid",
+        "title": "Enable Factory Droid / 启用 Factory Droid",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableQwenCode",
+        "title": "Enable Qwen Code / 启用 Qwen Code",
         "type": "boolean",
         "default": true
       }

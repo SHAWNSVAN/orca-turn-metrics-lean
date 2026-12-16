@@ -63,6 +63,19 @@
   --src-gemini: #c084fc;
   --src-pi: #fbbf24;
   --src-hermes: #f472b6;
+  --src-dsh: #60a5fa;
+  --src-zcode: #2dd4bf;
+  --src-copilot: #a78bfa;
+  --src-omp: #fbbf24;
+  --src-prime-agent: #22d3ee;
+  --src-openclaw: #fb7185;
+  --src-qoder: #818cf8;
+  --src-kimi: #34d399;
+  --src-muse: #e879f9;
+  --src-devin: #6ee7b7;
+  --src-jcode: #93c5fd;
+  --src-droid: #fdba74;
+  --src-qwen-code: #c4b5fd;
   --src-default: #4da6ff;
   --pill-bg-mix: 15%;
   --pill-border-mix: 26%;
@@ -182,6 +195,19 @@ html[data-panel-theme="light"] {
   --src-gemini: #7e22ce;
   --src-pi: #a14907;
   --src-hermes: #be185d;
+  --src-dsh: #1d4ed8;
+  --src-zcode: #0f766e;
+  --src-copilot: #6d28d9;
+  --src-omp: #b45309;
+  --src-prime-agent: #0e7490;
+  --src-openclaw: #be123c;
+  --src-qoder: #4338ca;
+  --src-kimi: #047857;
+  --src-muse: #a21caf;
+  --src-devin: #047857;
+  --src-jcode: #1d4ed8;
+  --src-droid: #c2410c;
+  --src-qwen-code: #6d28d9;
   --src-default: #0550ae;
   --pill-bg-mix: 11%;
   --pill-border-mix: 22%;
@@ -1175,6 +1201,19 @@ body {
 .src-gemini { --pill-color: var(--src-gemini); }
 .src-pi { --pill-color: var(--src-pi); }
 .src-hermes { --pill-color: var(--src-hermes); }
+.src-dsh { --pill-color: var(--src-dsh); }
+.src-zcode { --pill-color: var(--src-zcode); }
+.src-copilot { --pill-color: var(--src-copilot); }
+.src-omp { --pill-color: var(--src-omp); }
+.src-prime-agent { --pill-color: var(--src-prime-agent); }
+.src-openclaw { --pill-color: var(--src-openclaw); }
+.src-qoder { --pill-color: var(--src-qoder); }
+.src-kimi { --pill-color: var(--src-kimi); }
+.src-muse { --pill-color: var(--src-muse); }
+.src-devin { --pill-color: var(--src-devin); }
+.src-jcode { --pill-color: var(--src-jcode); }
+.src-droid { --pill-color: var(--src-droid); }
+.src-qwen-code { --pill-color: var(--src-qwen-code); }
 .src-default { --pill-color: var(--src-default); }
 
 .model-name {
@@ -2261,6 +2300,19 @@ body {
 .src-seg-gemini { --seg-color: var(--src-gemini); }
 .src-seg-pi { --seg-color: var(--src-pi); }
 .src-seg-hermes { --seg-color: var(--src-hermes); }
+.src-seg-dsh { --seg-color: var(--src-dsh); }
+.src-seg-zcode { --seg-color: var(--src-zcode); }
+.src-seg-copilot { --seg-color: var(--src-copilot); }
+.src-seg-omp { --seg-color: var(--src-omp); }
+.src-seg-prime-agent { --seg-color: var(--src-prime-agent); }
+.src-seg-openclaw { --seg-color: var(--src-openclaw); }
+.src-seg-qoder { --seg-color: var(--src-qoder); }
+.src-seg-kimi { --seg-color: var(--src-kimi); }
+.src-seg-muse { --seg-color: var(--src-muse); }
+.src-seg-devin { --seg-color: var(--src-devin); }
+.src-seg-jcode { --seg-color: var(--src-jcode); }
+.src-seg-droid { --seg-color: var(--src-droid); }
+.src-seg-qwen-code { --seg-color: var(--src-qwen-code); }
 .src-seg-default { --seg-color: var(--src-default); }
 
 /* ========== 独立浮窗模式（浅色 / 深色 / 自动主题自适应） ========== */

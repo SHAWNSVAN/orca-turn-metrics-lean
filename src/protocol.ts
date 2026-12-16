@@ -6,6 +6,26 @@ export type AgentSource =
   | 'gemini'
   | 'pi'
   | 'hermes'
+  | 'dsh'
+  | 'zcode'
+  | 'copilot'
+  | 'omp'
+  | 'prime-agent'
+  | 'openclaw'
+  | 'qoder'
+  | 'kimi'
+  | 'muse'
+  | 'devin'
+  | 'jcode'
+  | 'droid'
+  | 'qwen-code'
+
+export interface FocusedAgentInfo {
+  id: string
+  name: string
+  source: AgentSource | null
+  hasLocalMetrics: boolean
+}
 
 export type TokenScope = 'session' | 'turn' | 'context'
 
@@ -173,6 +193,7 @@ export type FollowMode =
   | 'workspace-recent'
   | 'empty-chat'
   | 'workspace-empty'
+  | 'unsupported-agent'
   | 'global-fallback'
 
 export const ALL_SOURCES: AgentSource[] = [
@@ -182,7 +203,20 @@ export const ALL_SOURCES: AgentSource[] = [
   'opencode',
   'gemini',
   'pi',
-  'hermes'
+  'hermes',
+  'dsh',
+  'zcode',
+  'copilot',
+  'omp',
+  'prime-agent',
+  'openclaw',
+  'qoder',
+  'kimi',
+  'muse',
+  'devin',
+  'jcode',
+  'droid',
+  'qwen-code'
 ]
 
 export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; color: string }> = {
@@ -192,7 +226,91 @@ export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; col
   opencode: { name: 'OpenCode', tag: 'OC', color: '#60a5fa' },
   gemini: { name: 'Gemini CLI', tag: 'GEM', color: '#c084fc' },
   pi: { name: 'pi', tag: 'pi', color: '#fbbf24' },
-  hermes: { name: 'Hermes', tag: 'HRM', color: '#f472b6' }
+  hermes: { name: 'Hermes', tag: 'HRM', color: '#f472b6' },
+  dsh: { name: 'DeepSeek Harness', tag: 'DSH', color: '#4f9dff' },
+  zcode: { name: 'ZCode', tag: 'ZCD', color: '#2dd4bf' },
+  copilot: { name: 'GitHub Copilot', tag: 'CPL', color: '#a78bfa' },
+  omp: { name: 'OMP', tag: 'OMP', color: '#f59e0b' },
+  'prime-agent': { name: 'Prime Agent', tag: 'PRM', color: '#22d3ee' },
+  openclaw: { name: 'OpenClaw', tag: 'OCW', color: '#fb7185' },
+  qoder: { name: 'Qoder CLI', tag: 'QDR', color: '#818cf8' },
+  kimi: { name: 'Kimi', tag: 'KMI', color: '#38d9a9' },
+  muse: { name: 'Muse', tag: 'MUS', color: '#e879f9' },
+  devin: { name: 'Devin', tag: 'DVN', color: '#6ee7b7' },
+  jcode: { name: 'Jcode', tag: 'JCD', color: '#93c5fd' },
+  droid: { name: 'Droid', tag: 'DRD', color: '#fdba74' },
+  'qwen-code': { name: 'Qwen Code', tag: 'QWN', color: '#c4b5fd' }
+}
+
+/**
+ * Exhaustive catalog of all 47 CLI agents supported by Orca
+ * (matching Orca's tui-agent-display-names.js).
+ */
+export const ORCA_TUI_AGENT_NAMES: Record<string, string> = {
+  claude: 'Claude',
+  'claude-agent-teams': 'Claude Agent Teams',
+  codebuddy: 'CodeBuddy',
+  openclaude: 'OpenClaude',
+  codex: 'Codex',
+  devin: 'Devin',
+  ante: 'Ante',
+  trae: 'Trae',
+  muse: 'Muse',
+  dsh: 'DeepSeek Harness',
+  reasonix: 'Reasonix',
+  zcode: 'ZCode',
+  autohand: 'Autohand Code',
+  opencode: 'OpenCode',
+  opencode2: 'OpenCode 2',
+  'mimo-code': 'MiMo Code',
+  'minimax-code': 'MiniMax Code',
+  pi: 'Pi',
+  omp: 'OMP',
+  'prime-agent': 'Prime Agent',
+  qoder: 'Qoder CLI',
+  'qoder-cn': 'Qoder CLI China',
+  gemini: 'Gemini',
+  antigravity: 'Antigravity',
+  aider: 'Aider',
+  goose: 'Goose',
+  amp: 'Amp',
+  kilo: 'Kilocode',
+  kiro: 'Kiro',
+  crush: 'Charm',
+  aug: 'Auggie',
+  cline: 'Cline',
+  codebuff: 'Codebuff',
+  freebuff: 'Freebuff',
+  'command-code': 'Command Code',
+  continue: 'Continue',
+  cursor: 'Cursor',
+  droid: 'Droid',
+  kimi: 'Kimi',
+  'mistral-vibe': 'Mistral Vibe',
+  'qwen-code': 'Qwen Code',
+  rovo: 'Rovo Dev',
+  hermes: 'Hermes',
+  openclaw: 'OpenClaw',
+  copilot: 'GitHub Copilot',
+  grok: 'Grok',
+  jcode: 'Jcode'
+}
+
+export function resolveOrcaAgentDisplayName(rawAgent?: string | null): string {
+  const clean = typeof rawAgent === 'string' ? rawAgent.trim() : ''
+  if (!clean) return ''
+  const low = clean.toLowerCase()
+  if (ORCA_TUI_AGENT_NAMES[low]) return ORCA_TUI_AGENT_NAMES[low]
+  if (low === 'agy') return 'Antigravity'
+  if (low === 'claude-code') return 'Claude Code'
+  if (low === 'gemini-cli') return 'Gemini CLI'
+  if (low === 'hermes-agent') return 'Hermes'
+  if (low === 'deepseek-harness') return 'DeepSeek Harness'
+  if (low === 'kimi-code') return 'Kimi'
+  if (low === 'qwen') return 'Qwen Code'
+  if (low === 'cursor-agent') return 'Cursor'
+  if (low === 'github-copilot') return 'GitHub Copilot'
+  return clean
 }
 
 export type CacheFreshnessStatus = 'disabled' | 'running' | 'warm' | 'expiring' | 'cold'
@@ -366,7 +484,9 @@ export interface PluginConfig {
   opencodeDbPath: string
   piSessionsPath: string
   hermesStatePath: string
-  enabledSources: Record<AgentSource, boolean>
+  dshSessionsPath?: string
+  zcodeDbPath?: string
+  enabledSources: Partial<Record<AgentSource, boolean>>
 }
 
 export interface MetricsStatePayload {
@@ -384,6 +504,8 @@ export interface MetricsStatePayload {
   selectedKey: string | null
   pinnedKey: string | null
   followMode: FollowMode
+  /** Focused Orca agent identity when known (used for honest empty/unsupported-metrics display). */
+  focusedAgent?: FocusedAgentInfo | null
   active: SessionMetrics | null
   cacheHealth: CacheHealthInfo
   sessions: SessionMetrics[]
@@ -697,17 +819,33 @@ export function formatStatusBarText(
   lang: ResolvedLanguage = 'zh',
   cacheHealth?: CacheHealthInfo | null,
   preset: StatusBarPreset = 'full',
-  customSections?: readonly StatusBarSection[] | string
+  customSections?: readonly StatusBarSection[] | string,
+  focusedAgent?: FocusedAgentInfo | null
 ): string {
   const effectivePreset = normalizeStatusBarPreset(preset)
   if (!session) {
+    if (focusedAgent && !focusedAgent.hasLocalMetrics) {
+      const name = focusedAgent.name || focusedAgent.id
+      if (effectivePreset === 'minimal') {
+        return clampStatusBarText(lang === 'en' ? `${name} · No logs` : `${name} · 无日志`)
+      }
+      return clampStatusBarText(
+        lang === 'en' ? `${name} · No local token logs` : `${name} · 无本地 Token 日志`
+      )
+    }
+    const emptyPrefix =
+      showAgentPrefix && focusedAgent?.source && SOURCE_LABELS[focusedAgent.source]
+        ? `[${SOURCE_LABELS[focusedAgent.source].tag}] `
+        : ''
     if (effectivePreset === 'minimal') {
-      return '0 tokens'
+      return clampStatusBarText(`${emptyPrefix}0 tokens`)
     }
     if (effectivePreset === 'standard') {
-      return lang === 'en'
-        ? '0 tokens • 0% cache │ TTFT -- │ -- tok/s'
-        : '0 tokens • 0% 缓存 │ TTFT -- │ -- tok/s'
+      return clampStatusBarText(
+        lang === 'en'
+          ? `${emptyPrefix}0 tokens • 0% cache │ TTFT -- │ -- tok/s`
+          : `${emptyPrefix}0 tokens • 0% 缓存 │ TTFT -- │ -- tok/s`
+      )
     }
     if (effectivePreset === 'custom') {
       const sections = normalizeStatusBarSections(customSections)
@@ -715,7 +853,7 @@ export function formatStatusBarText(
         sections,
         isCustom: true,
         lang,
-        prefix: '',
+        prefix: emptyPrefix,
         tok: '0',
         cachePct: 0,
         isCold: false,
@@ -733,9 +871,22 @@ export function formatStatusBarText(
       }
       return clampStatusBarText(candidates[candidates.length - 1])
     }
-    return lang === 'en'
-      ? '0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s'
-      : '0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s'
+    const fullCandidates =
+      lang === 'en'
+        ? [
+            `${emptyPrefix}0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s`,
+            `${emptyPrefix}0 tok • 0% cache │ 0 turns │ TTFT -- │ -- t/s`,
+            `${emptyPrefix}0 tok • 0% │ 0t │ TTFT -- │ -- t/s`
+          ]
+        : [
+            `${emptyPrefix}0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s`,
+            `${emptyPrefix}0 tok • 0% 缓存 │ 0 回合 │ TTFT -- │ -- t/s`,
+            `${emptyPrefix}0 tok • 0% │ 0轮 │ TTFT -- │ -- t/s`
+          ]
+    for (const c of fullCandidates) {
+      if (c.length <= STATUS_BAR_TEXT_MAX_LEN) return c
+    }
+    return clampStatusBarText(fullCandidates[fullCandidates.length - 1])
   }
   const { tokens, cachePct, reasoning, reasoningPct } = pickScopeNumbers(session, scope)
   const latest = session.latestTurn

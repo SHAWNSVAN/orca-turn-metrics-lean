@@ -175,6 +175,31 @@ function extractWorkspaceFromText(text: string): string | undefined {
   return mCmd?.[1]?.trim()
 }
 
+const INTERNAL_ORCA_HELPER_PROMPT_RES = [
+  /^Generate a short git branch name that summarizes\b/i,
+  /^Name this chat from the user's first request\./i,
+  /^Clean up text someone dictated by voice\./i
+]
+
+function isInternalOrcaHelperPrompt(raw: string): boolean {
+  const cleaned = raw.replace(/^\uFEFF/, '').trim()
+  if (!cleaned) return false
+  return INTERNAL_ORCA_HELPER_PROMPT_RES.some((re) => re.test(cleaned))
+}
+
+function extractRawUserRequestText(row: Record<string, unknown>, rawLine: string): string {
+  for (const field of ['content', 'text', 'message', 'prompt', 'user_input']) {
+    const val = row[field]
+    if (typeof val === 'string' && val.trim()) {
+      const m = val.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
+      return (m?.[1] ?? val).trim()
+    }
+  }
+  const unescaped = rawLine.replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\\"/g, '"')
+  const m = unescaped.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
+  return m?.[1]?.trim() || ''
+}
+
 function extractRequestTitle(row: Record<string, unknown>, rawLine: string): string | null {
   for (const field of ['content', 'text', 'message', 'prompt', 'user_input']) {
     const val = row[field]
@@ -257,6 +282,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const dbInfo = readAntigravityDb(filePath, convId)
   let cwd = dbInfo.cwd
   let title = ''
+  let firstRawUserRequest = ''
   let turnCount = 0
   let model: string | undefined
   let prevStepTs = 0
@@ -323,6 +349,9 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
 
     if (row.type === 'USER_INPUT') {
       turnCount++
+      if (!firstRawUserRequest) {
+        firstRawUserRequest = extractRawUserRequestText(row, trimmed)
+      }
       if (!title) {
         const t = extractRequestTitle(row, trimmed)
         if (t) title = t
@@ -372,6 +401,13 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
       genMs: dbt?.genMs ?? null
     })
     if (endTs) prevStepTs = endTs
+  }
+
+  // Exclude Orca's single-turn internal background utility prompts (auto branch naming,
+  // auto chat titling, voice cleanup) so they never pollute Live Session or Recent Sessions.
+  if (turnCount <= 1 && firstRawUserRequest && isInternalOrcaHelperPrompt(firstRawUserRequest)) {
+    sessionCache.set(filePath, { sig, liveStepStartMs: 0, session: null })
+    return null
   }
 
   const transcriptMtimeMs = Math.max(mtimeMs, st.mtimeMs)

@@ -2,8 +2,10 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import {
+  ALL_SOURCES,
   calcCachePct,
   normalizeModelName,
   toLocalDateKey,
@@ -334,8 +336,65 @@ export function isPathInside(target?: string | null, root?: string | null): bool
   return t === r || t.startsWith(`${r}/`)
 }
 
-const KNOWN_SOURCE_PREFIX_RE = /^(?:antigravity|claude|codex|opencode|gemini|pi|hermes):(.+)$/i
+const KNOWN_SOURCE_PREFIX_RE = new RegExp(
+  `^(?:${ALL_SOURCES.map((s) => s.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')).join('|')}):(.+)$`,
+  'i'
+)
 export const FILE_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * Decompresses single-frame or concatenated multi-frame Zstd buffers using Node's
+ * built-in `zlib.zstdDecompressSync`. DeepSeek Harness (`session.v4.jsonl.zstd`)
+ * appends one Zstd frame per event batch, whereas Node's `zstdDecompressSync` stops
+ * after the first frame unless frames are sliced cleanly.
+ */
+export function decompressConcatenatedZstd(raw: Buffer): Buffer | null {
+  if (!raw || raw.length < 4) return null
+  const zstdSync = (zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }).zstdDecompressSync
+  if (typeof zstdSync !== 'function') return null
+
+  const offsets: number[] = []
+  let idx = 0
+  while ((idx = raw.indexOf(ZSTD_MAGIC, idx)) !== -1) {
+    offsets.push(idx)
+    idx += 4
+  }
+  if (!offsets.length) return null
+
+  // Fast path: single frame
+  if (offsets.length === 1 && offsets[0] === 0) {
+    try {
+      return zstdSync(raw)
+    } catch {
+      return null
+    }
+  }
+
+  const chunks: Buffer[] = []
+  let i = 0
+  while (i < offsets.length) {
+    const start = offsets[i]
+    let decoded: Buffer | null = null
+    for (let j = i + 1; j <= offsets.length; j++) {
+      const end = j < offsets.length ? offsets[j] : raw.length
+      try {
+        decoded = zstdSync(raw.subarray(start, end))
+        i = j
+        break
+      } catch {
+        // Magic bytes may occur inside compressed payload; extend to next magic boundary
+      }
+    }
+    if (decoded) {
+      chunks.push(decoded)
+    } else {
+      i++
+    }
+  }
+  return chunks.length ? Buffer.concat(chunks) : null
+}
 
 export interface AdapterPriorityQuery {
   /** IDs that may match exact or unique abbreviated prefix. */

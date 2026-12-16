@@ -1,16 +1,31 @@
 import type { AgentSource, PluginConfig, SessionMetrics } from '../protocol.ts'
 import { scanAntigravitySessions } from './antigravity.ts'
-import { scanClaudeSessions } from './claude.ts'
+import { scanClaudeSessions, scanQoderSessions } from './claude.ts'
 import { scanCodexSessions } from './codex.ts'
 import {
   defaultHomeDir,
   type AdapterPriorityInput,
   type PriorityLookupInput
 } from './common.ts'
-import { scanGeminiSessions } from './gemini.ts'
+import { scanCopilotSessions } from './copilot.ts'
+import { scanDshSessions } from './dsh.ts'
+import {
+  scanDevinSessions,
+  scanDroidSessions,
+  scanJcodeSessions,
+  scanKimiSessions,
+  scanMuseSessions
+} from './extra-agents.ts'
+import { scanGeminiSessions, scanQwenCodeSessions } from './gemini.ts'
 import { scanHermesSessions } from './hermes.ts'
 import { scanOpenCodeSessions } from './opencode.ts'
-import { scanPiSessions } from './pi.ts'
+import {
+  scanOmpSessions,
+  scanOpenClawSessions,
+  scanPiSessions,
+  scanPrimeAgentSessions
+} from './pi.ts'
+import { scanZcodeSessions } from './zcode.ts'
 
 function priorityForSource(
   priorityInput: PriorityLookupInput,
@@ -31,7 +46,7 @@ export function collectAllSessions(
   maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
   const results: SessionMetrics[] = []
-  const enabled: Partial<Record<AgentSource, () => SessionMetrics[]>> = {
+  const enabled: Record<AgentSource, () => SessionMetrics[]> = {
     antigravity: () =>
       scanAntigravitySessions(homeDir, perSourceLimit, priorityForSource(priorityIds, 'antigravity'), maxAgeMs),
     claude: () =>
@@ -57,11 +72,37 @@ export function collectAllSessions(
         perSourceLimit,
         maxAgeMs,
         priorityForSource(priorityIds, 'hermes')
-      )
+      ),
+    dsh: () =>
+      scanDshSessions(homeDir, config.dshSessionsPath, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'dsh')),
+    zcode: () =>
+      scanZcodeSessions(homeDir, config.zcodeDbPath, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'zcode')),
+    copilot: () =>
+      scanCopilotSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'copilot')),
+    omp: () =>
+      scanOmpSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'omp')),
+    'prime-agent': () =>
+      scanPrimeAgentSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'prime-agent')),
+    openclaw: () =>
+      scanOpenClawSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'openclaw')),
+    qoder: () =>
+      scanQoderSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'qoder')),
+    kimi: () =>
+      scanKimiSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'kimi')),
+    muse: () =>
+      scanMuseSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'muse')),
+    devin: () =>
+      scanDevinSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'devin')),
+    jcode: () =>
+      scanJcodeSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'jcode')),
+    droid: () =>
+      scanDroidSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'droid')),
+    'qwen-code': () =>
+      scanQwenCodeSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'qwen-code'))
   }
 
   for (const [source, fn] of Object.entries(enabled) as Array<[AgentSource, () => SessionMetrics[]]>) {
-    if (!config.enabledSources[source]) continue
+    if (config.enabledSources[source] === false) continue
     try {
       results.push(...fn())
     } catch {

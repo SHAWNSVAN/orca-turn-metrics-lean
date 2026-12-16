@@ -16,7 +16,20 @@ const SOURCE_LABELS = {
   opencode: { name: 'OpenCode', cls: 'src-opencode', segCls: 'src-seg-opencode' },
   gemini: { name: 'Gemini CLI', cls: 'src-gemini', segCls: 'src-seg-gemini' },
   pi: { name: 'pi', cls: 'src-pi', segCls: 'src-seg-pi' },
-  hermes: { name: 'Hermes', cls: 'src-hermes', segCls: 'src-seg-hermes' }
+  hermes: { name: 'Hermes', cls: 'src-hermes', segCls: 'src-seg-hermes' },
+  dsh: { name: 'DeepSeek Harness', cls: 'src-dsh', segCls: 'src-seg-dsh' },
+  zcode: { name: 'ZCode', cls: 'src-zcode', segCls: 'src-seg-zcode' },
+  copilot: { name: 'GitHub Copilot', cls: 'src-copilot', segCls: 'src-seg-copilot' },
+  omp: { name: 'OMP', cls: 'src-omp', segCls: 'src-seg-omp' },
+  'prime-agent': { name: 'Prime Agent', cls: 'src-prime-agent', segCls: 'src-seg-prime-agent' },
+  openclaw: { name: 'OpenClaw', cls: 'src-openclaw', segCls: 'src-seg-openclaw' },
+  qoder: { name: 'Qoder CLI', cls: 'src-qoder', segCls: 'src-seg-qoder' },
+  kimi: { name: 'Kimi', cls: 'src-kimi', segCls: 'src-seg-kimi' },
+  muse: { name: 'Muse', cls: 'src-muse', segCls: 'src-seg-muse' },
+  devin: { name: 'Devin', cls: 'src-devin', segCls: 'src-seg-devin' },
+  jcode: { name: 'Jcode', cls: 'src-jcode', segCls: 'src-seg-jcode' },
+  droid: { name: 'Droid', cls: 'src-droid', segCls: 'src-seg-droid' },
+  'qwen-code': { name: 'Qwen Code', cls: 'src-qwen-code', segCls: 'src-seg-qwen-code' }
 }
 
 const THEME_ORDER = ['auto', 'light', 'dark']
@@ -3687,10 +3700,11 @@ function render(state, opts = {}) {
 
   const modeEl = el('modeBadge')
   const modeText = d.followMode[state.followMode] || ''
+  const isUnsupportedAgent = !s && state.followMode === 'unsupported-agent'
   const isEmptyChat =
     !s && (state.followMode === 'empty-chat' || state.followMode === 'workspace-empty')
   setTextIfChanged(modeEl, modeText)
-  if (modeEl) modeEl.classList.toggle('neutral', isEmptyChat)
+  if (modeEl) modeEl.classList.toggle('neutral', isEmptyChat || isUnsupportedAgent)
   setStylePropIfChanged(modeEl, 'display', !IS_POPOVER && modeText ? 'inline-block' : 'none')
   setStylePropIfChanged(el('followBtn'), 'display', state.pinnedKey ? 'inline-block' : 'none')
   el('prefixChk').checked = Boolean(state.config?.showAgentPrefix)
@@ -3853,12 +3867,27 @@ function render(state, opts = {}) {
 
     renderTurns(s, d)
   } else {
-    if (isEmptyChat) {
-      const wsName = state.focusedWorkspace?.name || ''
-      const wsBranch = state.focusedWorkspace?.branch || ''
-      const wsSub = wsName ? (wsBranch ? `${wsName} (${wsBranch})` : wsName) : ''
-      setTextIfChanged(pill, d.newChatPill)
+    const wsName = state.focusedWorkspace?.name || ''
+    const wsBranch = state.focusedWorkspace?.branch || ''
+    const wsSub = wsName ? (wsBranch ? `${wsName} (${wsBranch})` : wsName) : ''
+    if (isUnsupportedAgent) {
+      const agentName = state.focusedAgent?.name || d.unsupportedAgentFallback
+      setTextIfChanged(pill, agentName)
       setClassIfChanged(pill, 'agent-pill src-default')
+      setTextIfChanged(el('modelName'), '')
+      setTextIfChanged(el('updatedAt'), '')
+      setTextIfChanged(el('sessionTitle'), I18N.formatUnsupportedAgentTitle(agentName, lang))
+      setTextIfChanged(el('sessionCwd'), wsSub)
+    } else if (isEmptyChat) {
+      const focusedSource = state.focusedAgent?.source
+      if (focusedSource && SOURCE_LABELS[focusedSource]) {
+        const meta = getSourceMeta(focusedSource)
+        setTextIfChanged(pill, meta.name)
+        setClassIfChanged(pill, `agent-pill ${meta.cls}`)
+      } else {
+        setTextIfChanged(pill, d.newChatPill)
+        setClassIfChanged(pill, 'agent-pill src-default')
+      }
       setTextIfChanged(el('modelName'), '')
       setTextIfChanged(el('updatedAt'), '')
       setTextIfChanged(el('sessionTitle'), d.newChatEmptyTitle)

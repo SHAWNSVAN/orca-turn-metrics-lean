@@ -1,0 +1,888 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import zlib from 'node:zlib'
+import { clearAntigravityCache, parseAntigravityFile } from '../src/adapters/antigravity.ts'
+import { clearClaudeCache, scanQoderSessions } from '../src/adapters/claude.ts'
+import { clearCopilotCache, scanCopilotSessions } from '../src/adapters/copilot.ts'
+import { clearDshCache, parseDshFile, scanDshSessions } from '../src/adapters/dsh.ts'
+import {
+  clearExtraAgentsCache,
+  scanDevinSessions,
+  scanDroidSessions,
+  scanJcodeSessions,
+  scanKimiSessions,
+  scanMuseSessions
+} from '../src/adapters/extra-agents.ts'
+import { clearGeminiCache, scanQwenCodeSessions } from '../src/adapters/gemini.ts'
+import { collectAllSessions } from '../src/adapters/index.ts'
+import { clearOpenCodeCache, scanOpenCodeSessions } from '../src/adapters/opencode.ts'
+import {
+  clearPiCache,
+  scanOmpSessions,
+  scanOpenClawSessions,
+  scanPrimeAgentSessions
+} from '../src/adapters/pi.ts'
+import { clearZcodeCache, scanZcodeSessions } from '../src/adapters/zcode.ts'
+import { computeCacheHealth } from '../src/cache-health.ts'
+import { buildUsageHistory } from '../src/history.ts'
+import { buildStatusBarTooltip } from '../src/i18n.ts'
+import { estimateCostUsd, lookupModelPrice } from '../src/pricing.ts'
+import {
+  ALL_SOURCES,
+  ORCA_TUI_AGENT_NAMES,
+  SOURCE_LABELS,
+  STATUS_BAR_TEXT_MAX_LEN,
+  STATUS_BAR_TOOLTIP_MAX_LEN,
+  formatStatusBarText,
+  type PluginConfig,
+  type SessionMetrics
+} from '../src/protocol.ts'
+import {
+  normalizeAgentHint,
+  pickActiveSession,
+  resolveFocusedAgentInfo
+} from '../src/selection.ts'
+
+const req = createRequire(import.meta.url)
+const CJK_RE = /[\u4e00-\u9fff]/
+const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+function makeConcatenatedZstd(chunks: string[]): Buffer {
+  const zstdCompress = (zlib as unknown as { zstdCompressSync: (b: Buffer) => Buffer })
+    .zstdCompressSync
+  return Buffer.concat(chunks.map((c) => zstdCompress(Buffer.from(c, 'utf8'))))
+}
+
+function allEnabledConfig(overrides?: Partial<PluginConfig>): PluginConfig {
+  const enabledSources: Record<string, boolean> = {}
+  for (const s of ALL_SOURCES) enabledSources[s] = true
+  return {
+    clickOpenMode: 'sidebar',
+    defaultPanelTab: 'history',
+    popoverAutoClose: true,
+    tokenScope: 'session',
+    statusBarPreset: 'full',
+    statusBarSections: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed'],
+    panelTheme: 'auto',
+    language: 'en',
+    showAgentPrefix: true,
+    pollIntervalSec: 3,
+    enableCacheExpiryWarning: true,
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120,
+    opencodeDbPath: '',
+    piSessionsPath: '',
+    hermesStatePath: '',
+    dshSessionsPath: '',
+    zcodeDbPath: '',
+    enabledSources,
+    ...overrides
+  }
+}
+
+test('v1.10.0 DSH adapter parses multi-frame zstd session, exact TTFT/tok/s, context window, DeepSeek 60m TTL, pricing, history & rank #26+ deep lookup', () => {
+  clearDshCache()
+  const tmpHome = makeTempDir('tm-v110-dsh-')
+  try {
+    const now = Date.now()
+    const wrasseCwd = 'C:\\Users\\ASUS\\orca\\workspaces\\测试111\\wrasse'
+    const sessId = 'b2666000-ed9e-4cb4-bf82-54da4536419a'
+    const sessDir = path.join(
+      tmpHome,
+      '.dsh',
+      'sessions',
+      '--C-Users-ASUS-orca-workspaces-test-wrasse--',
+      sessId
+    )
+    fs.mkdirSync(sessDir, { recursive: true })
+
+    const t0 = now - 60_000
+    const frame1 =
+      JSON.stringify({
+        type: 'session',
+        version: 4,
+        id: sessId,
+        createdAt: t0,
+        cwd: wrasseCwd,
+        isSeeded: false,
+        delegationDepth: 0
+      }) + '\n'
+    const frame2 =
+      [
+        JSON.stringify({
+          type: 'model/selection',
+          seq: 3,
+          time: t0 + 100,
+          data: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' }
+        }),
+        JSON.stringify({
+          type: 'turn/start',
+          seq: 6,
+          time: t0 + 200,
+          data: { turn: 1 }
+        }),
+        JSON.stringify({
+          type: 'step/start',
+          seq: 8,
+          time: t0 + 300,
+          data: { turn: 1, step: 1 }
+        }),
+        JSON.stringify({
+          type: 'user/message',
+          seq: 10,
+          time: t0 + 310,
+          data: { content: [{ type: 'text', text: 'Draw a pelican riding a bicycle' }], source: { kind: 'user' } }
+        }),
+        JSON.stringify({
+          type: 'request/context',
+          seq: 14,
+          time: t0 + 320,
+          data: { provider: 'deepseek-official', model: 'deepseek-flash', contextWindow: 1048576 }
+        }),
+        JSON.stringify({
+          type: 'session/title',
+          seq: 15,
+          time: t0 + 330,
+          data: { title: 'Pelican Bike Art', source: { kind: 'generated' } }
+        })
+      ].join('\n') + '\n'
+    const frame3 =
+      [
+        JSON.stringify({
+          type: 'assistant/message',
+          seq: 17,
+          time: t0 + 3800,
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              role: 'assistant',
+              source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-flash' }
+            },
+            usage: {
+              inputTokens: 1200,
+              outputTokens: 600,
+              cacheReadTokens: 120000,
+              cacheWriteTokens: 0,
+              totalTokens: 121800
+            },
+            stream: [
+              { type: 'chunk', time: t0 + 1300, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
+              { type: 'chunk', time: t0 + 3300, chunk: { type: 'finish', reason: { kind: 'stop' } } }
+            ]
+          }
+        }),
+        JSON.stringify({ type: 'turn/end', seq: 18, time: t0 + 3850, data: { turn: 1 } })
+      ].join('\n') + '\n'
+
+    const zstdPath = path.join(sessDir, 'session.v4.jsonl.zstd')
+    fs.writeFileSync(zstdPath, makeConcatenatedZstd([frame1, frame2, frame3]))
+
+    // Add a subagent session (delegationDepth: 1) which MUST be skipped
+    const subDir = path.join(tmpHome, '.dsh', 'sessions', '--sub--', 'subagent-0001')
+    fs.mkdirSync(subDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(subDir, 'session.v4.jsonl.zstd'),
+      makeConcatenatedZstd([
+        JSON.stringify({
+          type: 'session',
+          version: 4,
+          id: 'subagent-0001',
+          createdAt: t0,
+          cwd: wrasseCwd,
+          delegationDepth: 1
+        }) + '\n'
+      ])
+    )
+
+    // Add 26 newer dummy sessions to verify rank #26+ deep priority lookup
+    const oldTargetTime = new Date(now - 5 * 86_400_000)
+    fs.utimesSync(zstdPath, oldTargetTime, oldTargetTime)
+    for (let i = 0; i < 26; i++) {
+      const id = `dsh-newer-${String(i).padStart(2, '0')}`
+      const d = path.join(tmpHome, '.dsh', 'sessions', '--newer--', id)
+      fs.mkdirSync(d, { recursive: true })
+      fs.writeFileSync(
+        path.join(d, 'session.jsonl'),
+        [
+          JSON.stringify({ type: 'session', version: 4, id, createdAt: now - 1000 * (i + 1), cwd: '/tmp/other', delegationDepth: 0 }),
+          JSON.stringify({
+            type: 'assistant/message',
+            time: now - 1000 * (i + 1),
+            data: {
+              turn: 1,
+              step: 1,
+              message: { source: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+              usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 120 }
+            }
+          })
+        ].join('\n')
+      )
+    }
+
+    const parsed = parseDshFile(zstdPath, oldTargetTime.getTime())
+    assert.ok(parsed)
+    assert.equal(parsed.source, 'dsh')
+    assert.equal(parsed.sessionId, sessId)
+    assert.equal(parsed.title, 'Pelican Bike Art')
+    assert.equal(parsed.cwd, wrasseCwd)
+    assert.equal(parsed.model, 'deepseek-flash')
+    assert.equal(parsed.contextWindowTokens, 1048576)
+    assert.equal(parsed.turnCount, 1)
+    assert.equal(parsed.totals.input, 1200)
+    assert.equal(parsed.totals.cached, 120000)
+    assert.equal(parsed.totals.output, 600)
+    assert.equal(parsed.totals.totalTokens, 121800)
+    assert.equal(parsed.totals.cachePct, 99)
+    assert.equal(parsed.latestTurn?.ttftMs, 1000)
+    assert.equal(parsed.latestTurn?.genMs, 2000)
+    assert.equal(parsed.latestTurn?.durMs, 3000)
+    assert.ok(parsed.latestTurn?.tps != null && Math.abs(parsed.latestTurn.tps - 300) < 1)
+
+    // Auto cache TTL -> DeepSeek 60m
+    const ch = computeCacheHealth(parsed, { nowMs: t0 + 10_000, cacheTtlMinutes: 0, compactRecommendK: 120 })
+    assert.equal(ch.effectiveTtlMinutes, 60)
+    assert.equal(ch.ttlProvider, 'DeepSeek')
+    assert.equal(ch.status, 'warm')
+
+    // Official pricing for deepseek-flash
+    const rate = lookupModelPrice(parsed.model)
+    assert.deepEqual(rate, { input: 0.3, cached: 0.006, cacheWrite: 0.3, output: 1.2 })
+    const cost = estimateCostUsd(parsed.model, parsed.totals.input, parsed.totals.cached, 0, parsed.totals.output)
+    assert.ok(cost != null && cost > 0)
+
+    // Deep priority lookup finds rank #27 session and excludes subagent
+    const scanned = scanDshSessions(tmpHome, undefined, 24, 30 * 86_400_000, [sessId])
+    assert.ok(scanned.some((s) => s.sessionId === sessId), 'deep lookup should recover rank #27 DSH session')
+    assert.ok(!scanned.some((s) => s.sessionId === 'subagent-0001'), 'subagent must be skipped')
+
+    // History aggregation reconciles DSH usageBuckets
+    const hist = buildUsageHistory([parsed], '365d', now)
+    assert.equal(hist.totalTokens, 121800)
+    assert.equal(hist.agents.find((a) => a.source === 'dsh')?.totalTokens, 121800)
+    assert.ok(hist.estimatedCostUsd != null && hist.estimatedCostUsd > 0)
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 screenshot bug regression: AGY branch-naming helper is filtered and focused DSH / non-metrics CLI NEVER falls back to AGY', () => {
+  clearAntigravityCache()
+  const tmpHome = makeTempDir('tm-v110-agy-')
+  try {
+    const wrasseCwd = 'C:\\Users\\ASUS\\orca\\workspaces\\测试111\\wrasse'
+    // 1. Single-turn Orca internal branch-naming helper transcript -> MUST be filtered out
+    const helperDir = path.join(
+      tmpHome,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      '00903a52-ae38-4ef3-8fcc-4e9b403f1254',
+      '.system_generated',
+      'logs'
+    )
+    fs.mkdirSync(helperDir, { recursive: true })
+    const helperFile = path.join(helperDir, 'transcript.jsonl')
+    fs.writeFileSync(
+      helperFile,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: new Date().toISOString(),
+          content:
+            '<USER_REQUEST>\nGenerate a short git branch name that summarizes the coding task described below.\nOutput ONLY the branch name on a single line, nothing else.\n\nUser request:\n你好\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'MODEL_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 150,
+          output_tokens: 10,
+          created_at: new Date().toISOString()
+        })
+      ].join('\n')
+    )
+    assert.equal(parseAntigravityFile(helperFile, Date.now()), null)
+
+    // 2. Real user AGY session in the same wrasse cwd
+    const now = Date.now()
+    const agySession: SessionMetrics = {
+      key: 'antigravity:agy-real-1',
+      source: 'antigravity',
+      sessionId: 'agy-real-1',
+      title: 'Real AGY chat',
+      cwd: wrasseCwd,
+      model: 'gemini-4-neon-high',
+      updatedAt: now - 5000,
+      running: false,
+      turnCount: 2,
+      totals: { input: 500, cached: 1000, cacheWrite: 0, output: 100, reasoning: 0, totalTokens: 1600, cachePct: 67 },
+      latestTurn: null,
+      latestContext: null,
+      avgTps: null,
+      avgTtftMs: null,
+      turns: []
+    }
+    const dshSession: SessionMetrics = {
+      key: 'dsh:b2666000-ed9e-4cb4-bf82-54da4536419a',
+      source: 'dsh',
+      sessionId: 'b2666000-ed9e-4cb4-bf82-54da4536419a',
+      title: '你好',
+      cwd: wrasseCwd,
+      model: 'deepseek-flash',
+      updatedAt: now - 10_000,
+      running: false,
+      turnCount: 3,
+      totals: { input: 45542, cached: 4207232, cacheWrite: 0, output: 89353, reasoning: 0, totalTokens: 4342127, cachePct: 99 },
+      latestTurn: null,
+      latestContext: null,
+      avgTps: 292.3,
+      avgTtftMs: 1164,
+      turns: []
+    }
+
+    // 2a. Focused DSH terminal WITHOUT providerSessionId picks DSH even when AGY is newer in same cwd
+    const resDsh = pickActiveSession([agySession, dshSession], {
+      pinnedKey: null,
+      focusedPath: wrasseCwd,
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set(),
+      focusedHint: { surface: 'terminal', terminalId: 'term-dsh', agent: 'dsh' }
+    })
+    assert.equal(resDsh.session?.source, 'dsh')
+    assert.equal(resDsh.session?.sessionId, dshSession.sessionId)
+
+    // 2b. Focused DSH terminal when NO DSH session exists yet -> empty-chat, NEVER hijacks with AGY!
+    const resDshEmpty = pickActiveSession([agySession], {
+      pinnedKey: null,
+      focusedPath: wrasseCwd,
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set(),
+      focusedHint: { surface: 'terminal', terminalId: 'term-dsh', agent: 'dsh' }
+    })
+    assert.equal(resDshEmpty.session, null)
+    assert.equal(resDshEmpty.followMode, 'empty-chat')
+    assert.equal(resDshEmpty.focusedAgent?.source, 'dsh')
+    assert.equal(resDshEmpty.focusedAgent?.hasLocalMetrics, true)
+
+    // 2c. Focused non-metrics Orca CLI (Cursor / CodeBuddy / Grok) -> unsupported-agent, NEVER hijacks with AGY!
+    for (const nonMetricsAgent of ['cursor', 'codebuddy', 'cline', 'grok', 'kiro', 'rovo', 'continue', 'aider']) {
+      const resUnsup = pickActiveSession([agySession, dshSession], {
+        pinnedKey: null,
+        focusedPath: wrasseCwd,
+        hasFocusedWorkspace: true,
+        workspaceSessionPrefixes: new Set(),
+        focusedHint: { surface: 'terminal', terminalId: `term-${nonMetricsAgent}`, agent: nonMetricsAgent }
+      })
+      assert.equal(resUnsup.session, null, `${nonMetricsAgent} must never hijack with another agent`)
+      assert.equal(resUnsup.followMode, 'unsupported-agent')
+      assert.equal(resUnsup.focusedAgent?.hasLocalMetrics, false)
+      assert.ok(resUnsup.focusedAgent?.name)
+    }
+
+    // 2d. exactWorkspaceEntries tagged with a non-metrics provider never matches another agent by ID
+    const resScoped = pickActiveSession([agySession], {
+      pinnedKey: null,
+      focusedPath: wrasseCwd,
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set(),
+      strictWorkspaceIsolation: true,
+      exactWorkspaceEntries: [{ id: 'agy-real-1', provider: 'cursor' }]
+    })
+    assert.equal(resScoped.session, null)
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 all 12 additional local-metrics CLI adapters parse real-format fixtures accurately', () => {
+  clearZcodeCache()
+  clearCopilotCache()
+  clearPiCache()
+  clearClaudeCache()
+  clearGeminiCache()
+  clearOpenCodeCache()
+  clearExtraAgentsCache()
+
+  const tmpHome = makeTempDir('tm-v110-all-')
+  const now = Date.now()
+  const isoNow = new Date(now - 30_000).toISOString()
+  const isoLater = new Date(now - 25_000).toISOString()
+
+  try {
+    // 1. ZCode SQLite (verifies input - cache subtraction & reasoning subset & TTFT/dur)
+    const { DatabaseSync } = req('node:sqlite')
+    const zcodeDb = path.join(tmpHome, '.zcode', 'cli', 'db', 'db.sqlite')
+    fs.mkdirSync(path.dirname(zcodeDb), { recursive: true })
+    const db = new DatabaseSync(zcodeDb)
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INT, time_updated INT, time_deleted INT, parent_id TEXT);
+      CREATE TABLE model_usage (
+        id TEXT PRIMARY KEY, session_id TEXT, turn_id TEXT, provider_id TEXT, model_id TEXT, status TEXT,
+        started_at INT, first_token_at INT, completed_at INT, duration_ms INT, time_to_first_token_ms INT,
+        input_tokens INT, output_tokens INT, reasoning_tokens INT,
+        cache_creation_input_tokens INT, cache_read_input_tokens INT, computed_total_tokens INT
+      );
+    `)
+    db.prepare(`INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL, NULL)`).run(
+      'sess_zcode_01',
+      '/proj/zcode',
+      'Build chart',
+      now - 40_000,
+      now - 20_000
+    )
+    db.prepare(
+      `INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      'u1',
+      'sess_zcode_01',
+      'turn_1',
+      'deepseek-official',
+      'deepseek-v4.1-flash',
+      'completed',
+      now - 30_000,
+      now - 28_000,
+      now - 24_000,
+      6000,
+      2000,
+      304631,
+      1270,
+      869,
+      0,
+      300672,
+      305901
+    )
+    db.close()
+
+    const zSessions = scanZcodeSessions(tmpHome, undefined, 10)
+    assert.equal(zSessions.length, 1)
+    assert.equal(zSessions[0].source, 'zcode')
+    assert.equal(zSessions[0].totals.input, 304631 - 300672)
+    assert.equal(zSessions[0].totals.cached, 300672)
+    assert.equal(zSessions[0].totals.output, 1270)
+    assert.equal(zSessions[0].totals.reasoning, 869)
+    assert.equal(zSessions[0].totals.totalTokens, 305901)
+    assert.equal(zSessions[0].latestTurn?.ttftMs, 2000)
+
+    // 2. GitHub Copilot CLI (shutdown modelMetrics with accountingSnapshot dedup)
+    const copilotDir = path.join(tmpHome, '.copilot', 'session-state', '1b087d44-eb9c-41cc-9f6c-2e22795cd065')
+    fs.mkdirSync(copilotDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(copilotDir, 'events.jsonl'),
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: isoNow,
+          data: {
+            sessionId: '1b087d44-eb9c-41cc-9f6c-2e22795cd065',
+            startTime: isoNow,
+            selectedModel: 'gpt-5.3-codex',
+            context: { cwd: '/proj/copilot', branch: 'main' }
+          }
+        }),
+        JSON.stringify({ type: 'user.message', timestamp: isoNow, data: { content: 'Explain this file' } }),
+        JSON.stringify({
+          type: 'session.shutdown',
+          timestamp: isoLater,
+          data: {
+            currentModel: 'gpt-5.3-codex',
+            totalApiDurationMs: 4200,
+            accountingSnapshot: { v: 1 },
+            modelMetrics: {
+              'gpt-5.3-codex': {
+                usage: { inputTokens: 22858, outputTokens: 139, cacheReadTokens: 10000, cacheWriteTokens: 0, reasoningTokens: 77 }
+              }
+            }
+          }
+        })
+      ].join('\n')
+    )
+    const cSessions = scanCopilotSessions(tmpHome, 10)
+    assert.equal(cSessions.length, 1)
+    assert.equal(cSessions[0].source, 'copilot')
+    assert.equal(cSessions[0].totals.input, 12858)
+    assert.equal(cSessions[0].totals.cached, 10000)
+    assert.equal(cSessions[0].totals.output, 139)
+    assert.equal(cSessions[0].totals.reasoning, 77)
+    assert.equal(cSessions[0].hasMeasuredContext, false)
+
+    // 3. Pi-family: OMP, Prime Agent, OpenClaw
+    const piSample = [
+      JSON.stringify({ type: 'session', id: 'pi-fam-001', cwd: '/proj/pi-fam', timestamp: isoNow }),
+      JSON.stringify({ type: 'message', timestamp: isoNow, message: { role: 'user', content: 'Refactor auth' } }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: isoLater,
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          usage: { input: 500, cacheRead: 2000, cacheWrite: 100, output: 300, reasoning: 50 }
+        }
+      })
+    ].join('\n')
+
+    const ompFile = path.join(tmpHome, '.omp', 'agent', 'sessions', 'omp-1.jsonl')
+    fs.mkdirSync(path.dirname(ompFile), { recursive: true })
+    fs.writeFileSync(ompFile, piSample)
+    assert.equal(scanOmpSessions(tmpHome, 10)[0]?.source, 'omp')
+    assert.equal(scanOmpSessions(tmpHome, 10)[0]?.totals.output, 350)
+
+    const primeFile = path.join(tmpHome, '.prime', 'agent', 'sessions', 'prime-1.jsonl')
+    fs.mkdirSync(path.dirname(primeFile), { recursive: true })
+    fs.writeFileSync(primeFile, piSample)
+    assert.equal(scanPrimeAgentSessions(tmpHome, 10)[0]?.source, 'prime-agent')
+
+    const clawFile = path.join(tmpHome, '.openclaw', 'agents', 'default', 'sessions', 'claw-1.jsonl')
+    fs.mkdirSync(path.dirname(clawFile), { recursive: true })
+    fs.writeFileSync(clawFile, piSample)
+    assert.equal(scanOpenClawSessions(tmpHome, 10)[0]?.source, 'openclaw')
+
+    // 4. Qoder CLI (including qoder-cn)
+    const qoderFile = path.join(tmpHome, '.qoder', 'projects', 'p1', 'qoder-001.jsonl')
+    fs.mkdirSync(path.dirname(qoderFile), { recursive: true })
+    fs.writeFileSync(
+      qoderFile,
+      [
+        JSON.stringify({ type: 'workspace-directories', directories: ['/proj/qoder'], timestamp: isoNow }),
+        JSON.stringify({ type: 'user', sessionId: 'qoder-001', timestamp: isoNow, message: { content: 'Fix SQL query' } }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'qoder-001',
+          timestamp: isoLater,
+          message: {
+            id: 'm1',
+            model: 'qwen3-coder',
+            usage: { input_tokens: 800, cache_read_input_tokens: 4000, cache_creation_input_tokens: 0, output_tokens: 250 }
+          }
+        })
+      ].join('\n')
+    )
+    const qoderSessions = scanQoderSessions(tmpHome, 10)
+    assert.equal(qoderSessions.length, 1)
+    assert.equal(qoderSessions[0].source, 'qoder')
+    assert.equal(qoderSessions[0].cwd, '/proj/qoder')
+    assert.equal(qoderSessions[0].totals.totalTokens, 5050)
+
+    // 5. Kimi Code
+    const kimiRoot = path.join(tmpHome, '.kimi-code', 'sessions')
+    const kimiSessDir = path.join(kimiRoot, 'projhash', 'session_kimi01')
+    fs.mkdirSync(path.join(kimiSessDir, 'agents', 'main'), { recursive: true })
+    fs.writeFileSync(
+      path.join(kimiRoot, 'session_index.jsonl'),
+      JSON.stringify({ sessionId: 'session_kimi01', workDir: '/proj/kimi' }) + '\n'
+    )
+    fs.writeFileSync(
+      path.join(kimiSessDir, 'state.json'),
+      JSON.stringify({ title: 'Optimize kernel', createdAt: now - 30_000, updatedAt: now - 20_000, agents: { main: { type: 'main', parentAgentId: null } } })
+    )
+    fs.writeFileSync(
+      path.join(kimiSessDir, 'agents', 'main', 'wire.jsonl'),
+      [
+        JSON.stringify({ type: 'config.update', modelAlias: 'kimi-k2.5', timestamp: now - 29_000 }),
+        JSON.stringify({ type: 'context.append_message', timestamp: now - 28_000, message: { role: 'user', content: 'Optimize kernel' } }),
+        JSON.stringify({
+          type: 'usage.record',
+          usageScope: 'call',
+          model: 'kimi-k2.5',
+          timestamp: now - 24_000,
+          usage: { inputOther: 600, inputCacheRead: 5000, inputCacheCreation: 0, output: 400 }
+        }),
+        JSON.stringify({
+          type: 'usage.record',
+          usageScope: 'session',
+          model: 'kimi-k2.5',
+          timestamp: now - 23_000,
+          usage: { inputOther: 600, inputCacheRead: 5000, inputCacheCreation: 0, output: 400 }
+        })
+      ].join('\n')
+    )
+    const kimiSessions = scanKimiSessions(tmpHome, 10)
+    assert.equal(kimiSessions.length, 1)
+    assert.equal(kimiSessions[0].source, 'kimi')
+    assert.equal(kimiSessions[0].cwd, '/proj/kimi')
+    assert.equal(kimiSessions[0].totals.totalTokens, 6000)
+
+    // 6. Muse
+    const museFile = path.join(tmpHome, '.local', 'share', 'muse', 'sessions', 'muse-sess-1', 'session.jsonl')
+    fs.mkdirSync(path.dirname(museFile), { recursive: true })
+    fs.writeFileSync(
+      museFile,
+      [
+        JSON.stringify({ payload_type: 'runtime.session.metadata', recorded_at: now * 1000, payload: { record: { workspace_root: '/proj/muse' } } }),
+        JSON.stringify({ payload_type: 'run.model.configured', recorded_at: now * 1000, payload: { record: { model_id: 'claude-sonnet-5-5' } } }),
+        JSON.stringify({ payload_type: 'runtime.user_intent.accepted', recorded_at: (now - 10_000) * 1000, payload: { refill_blocks: [{ type: 'text', text: 'Write tests' }] } }),
+        JSON.stringify({
+          payload_type: 'runtime.session',
+          recorded_at: (now - 5_000) * 1000,
+          payload: { event: { kind: 'model_completed', model: 'claude-sonnet-5-5', usage: { input_tokens: 1500, output_tokens: 300 } } }
+        })
+      ].join('\n')
+    )
+    const museSessions = scanMuseSessions(tmpHome, 10)
+    assert.equal(museSessions.length, 1)
+    assert.equal(museSessions[0].source, 'muse')
+    assert.equal(museSessions[0].totals.totalTokens, 1800)
+
+    // 7. Devin CLI
+    const prevDevinHome = process.env.DEVIN_HOME
+    try {
+      const devinHome = path.join(tmpHome, 'devin-cli')
+      process.env.DEVIN_HOME = devinHome
+      const devinFile = path.join(devinHome, 'transcripts', 'devin-01.json')
+      fs.mkdirSync(path.dirname(devinFile), { recursive: true })
+      fs.writeFileSync(
+        devinFile,
+        JSON.stringify({
+          session_id: 'devin-01',
+          working_directory: '/proj/devin',
+          agent: { model_name: 'gpt-5.4' },
+          steps: [
+            { source: 'user', timestamp: isoNow, message: 'Fix CI pipeline' },
+            {
+              source: 'agent',
+              timestamp: isoLater,
+              metadata: { metrics: { prompt_tokens: 3000, cache_read_tokens: 2000, completion_tokens: 400 } }
+            }
+          ]
+        })
+      )
+      const devinSessions = scanDevinSessions(tmpHome, 10)
+      assert.equal(devinSessions.length, 1)
+      assert.equal(devinSessions[0].source, 'devin')
+      assert.equal(devinSessions[0].totals.input, 1000)
+      assert.equal(devinSessions[0].totals.cached, 2000)
+      assert.equal(devinSessions[0].totals.output, 400)
+    } finally {
+      if (prevDevinHome === undefined) delete process.env.DEVIN_HOME
+      else process.env.DEVIN_HOME = prevDevinHome
+    }
+
+    // 8. Jcode
+    const jcodeFile = path.join(tmpHome, '.jcode', 'sessions', 'session_jc01.json')
+    fs.mkdirSync(path.dirname(jcodeFile), { recursive: true })
+    fs.writeFileSync(
+      jcodeFile,
+      JSON.stringify({
+        id: 'jc01',
+        title: 'Add webhook',
+        working_dir: '/proj/jcode',
+        model: 'claude-opus-4-6',
+        created_at: isoNow,
+        updated_at: isoLater,
+        messages: [
+          { role: 'user', timestamp: isoNow, content: 'Add webhook' },
+          { role: 'assistant', timestamp: isoLater, content: 'Done', token_usage: { input_tokens: 1800, output_tokens: 320 } }
+        ]
+      })
+    )
+    const jcodeSessions = scanJcodeSessions(tmpHome, 10)
+    assert.equal(jcodeSessions.length, 1)
+    assert.equal(jcodeSessions[0].source, 'jcode')
+    assert.equal(jcodeSessions[0].totals.totalTokens, 2120)
+
+    // 9. Factory Droid
+    const droidFile = path.join(tmpHome, '.factory', 'sessions', 'droid-01.jsonl')
+    fs.mkdirSync(path.dirname(droidFile), { recursive: true })
+    fs.writeFileSync(
+      droidFile,
+      [
+        JSON.stringify({ type: 'session_start', id: 'droid-01', cwd: '/proj/droid', timestamp: isoNow }),
+        JSON.stringify({ type: 'message', role: 'user', text: 'Audit Dockerfile', timestamp: isoNow })
+      ].join('\n')
+    )
+    fs.writeFileSync(
+      path.join(tmpHome, '.factory', 'sessions', 'droid-01.settings.json'),
+      JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        tokenUsage: { inputTokens: 1200, cacheReadTokens: 8000, cacheCreationTokens: 300, outputTokens: 500 }
+      })
+    )
+    const droidSessions = scanDroidSessions(tmpHome, 10)
+    assert.equal(droidSessions.length, 1)
+    assert.equal(droidSessions[0].source, 'droid')
+    assert.equal(droidSessions[0].totals.totalTokens, 10000)
+    assert.equal(droidSessions[0].hasMeasuredContext, false)
+
+    // 10. Qwen Code
+    const qwenFile = path.join(tmpHome, '.qwen', 'projects', 'p1', 'chats', 'qwen-01.jsonl')
+    fs.mkdirSync(path.dirname(qwenFile), { recursive: true })
+    fs.writeFileSync(
+      qwenFile,
+      [
+        JSON.stringify({ type: 'user', sessionId: 'qwen-01', cwd: '/proj/qwen', timestamp: isoNow, content: 'Write unit test' }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'qwen-01',
+          model: 'qwen3-coder',
+          timestamp: isoLater,
+          usageMetadata: { promptTokenCount: 2500, cachedContentTokenCount: 1500, candidatesTokenCount: 300, thoughtsTokenCount: 100 }
+        })
+      ].join('\n')
+    )
+    const qwenSessions = scanQwenCodeSessions(tmpHome, 10)
+    assert.equal(qwenSessions.length, 1)
+    assert.equal(qwenSessions[0].source, 'qwen-code')
+    assert.equal(qwenSessions[0].totals.input, 1000)
+    assert.equal(qwenSessions[0].totals.cached, 1500)
+    assert.equal(qwenSessions[0].totals.output, 400)
+    assert.equal(qwenSessions[0].totals.reasoning, 100)
+
+    // 11. OpenCode 2 channel DB (`opencode-beta.db`)
+    const prevXdg = process.env.XDG_DATA_HOME
+    try {
+      process.env.XDG_DATA_HOME = path.join(tmpHome, 'xdg-data')
+      const ocDir = path.join(tmpHome, 'xdg-data', 'opencode')
+      fs.mkdirSync(ocDir, { recursive: true })
+      const oc2DbPath = path.join(ocDir, 'opencode-beta.db')
+      const ocDb = new DatabaseSync(oc2DbPath)
+      ocDb.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_updated INT, time_busy INT, time_idle INT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INT, time_updated INT, data TEXT);
+      `)
+      ocDb.prepare(`INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL, ?)`).run('ses_oc2_01', '/proj/oc2', 'OC2 Test', 'gpt-5.4', now - 5000, now - 5000)
+      ocDb.prepare(`INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)`).run('m1', 'ses_oc2_01', 'user', now - 10_000, now - 10_000, JSON.stringify({ role: 'user', content: 'Hi OC2' }))
+      ocDb.prepare(`INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)`).run(
+        'm2',
+        'ses_oc2_01',
+        'assistant',
+        now - 9000,
+        now - 5000,
+        JSON.stringify({ role: 'assistant', modelID: 'gpt-5.4', tokens: { input: 900, output: 100, reasoning: 20, cache: { read: 1000, write: 0 } }, time: { created: now - 9000, completed: now - 5000 } })
+      )
+      ocDb.close()
+      const ocSessions = scanOpenCodeSessions(tmpHome, undefined, 10)
+      assert.ok(ocSessions.some((s) => s.sessionId === 'ses_oc2_01'))
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = prevXdg
+    }
+
+    // Verify collectAllSessions picks up all newly created sessions cleanly
+    const all = collectAllSessions(allEnabledConfig(), tmpHome, 10)
+    for (const expectedSource of ['zcode', 'copilot', 'omp', 'prime-agent', 'openclaw', 'qoder', 'kimi', 'muse', 'jcode', 'droid', 'qwen-code']) {
+      assert.ok(all.some((s) => s.source === expectedSource), `collectAllSessions should include ${expectedSource}`)
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 manifest, 47-agent registry, panel SOURCE_LABELS parity, EN/ZH zero-CJK & 64/256 bounds across all 20 adapters + unsupported agents', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'orca-plugin.json'), 'utf8'))
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'))
+
+  assert.equal(manifest.version, '1.10.0')
+  assert.equal(pkg.version, '1.10.0')
+  assert.deepEqual(
+    (manifest.capabilities || []).map((c: { kind: string }) => c.kind),
+    ['storage:own', 'settings:own', 'workspace:read', 'agent:read', 'history:read']
+  )
+
+  // All 47 Orca TUI agents must exist in ORCA_TUI_AGENT_NAMES
+  assert.equal(Object.keys(ORCA_TUI_AGENT_NAMES).length, 47)
+  assert.equal(ALL_SOURCES.length, 20)
+
+  // Verify every Orca agent resolves cleanly (either hasLocalMetrics=true with valid AgentSource, or hasLocalMetrics=false)
+  for (const agentId of Object.keys(ORCA_TUI_AGENT_NAMES)) {
+    const info = resolveFocusedAgentInfo(agentId)
+    assert.ok(info, `resolveFocusedAgentInfo(${agentId}) must not be null`)
+    assert.ok(info.name.length > 0)
+    if (info.hasLocalMetrics) {
+      assert.ok(info.source && ALL_SOURCES.includes(info.source))
+    } else {
+      assert.equal(info.source, null)
+    }
+  }
+  assert.equal(normalizeAgentHint('opencode2'), 'opencode')
+  assert.equal(normalizeAgentHint('claude-agent-teams'), 'claude')
+  assert.equal(normalizeAgentHint('qoder-cn'), 'qoder')
+  assert.equal(normalizeAgentHint('dsh'), 'dsh')
+
+  // Verify panel/i18n.js & panel/app.js parity with ALL_SOURCES and 0 stray CJK in EN
+  const ctx: Record<string, unknown> = {}
+  ctx.window = ctx
+  ctx.globalThis = ctx
+  vm.runInNewContext(fs.readFileSync(path.join(REPO_DIR, 'panel/i18n.js'), 'utf8'), ctx)
+  const i18n = (ctx as Record<string, any>).TurnMetricsI18n
+  assert.equal(i18n.DICT.en.followMode['unsupported-agent'], 'No Local Logs')
+  assert.equal(i18n.DICT.zh.followMode['unsupported-agent'], '无本地日志')
+  assert.doesNotMatch(i18n.formatUnsupportedAgentTitle('Cursor', 'en'), CJK_RE)
+
+  const appSource = fs.readFileSync(path.join(REPO_DIR, 'panel/app.js'), 'utf8')
+  const styleSource = fs.readFileSync(path.join(REPO_DIR, 'panel/style.css'), 'utf8')
+  for (const src of ALL_SOURCES) {
+    assert.ok(SOURCE_LABELS[src], `SOURCE_LABELS missing ${src}`)
+    assert.ok(appSource.includes(`src-${src}`), `panel/app.js missing src-${src}`)
+    assert.ok(styleSource.includes(`--src-${src}`), `panel/style.css missing --src-${src}`)
+  }
+
+  // Status bar <= 64 and tooltip <= 256 across all 20 adapters + unsupported-agent in EN & ZH
+  const now = Date.now()
+  for (const src of ALL_SOURCES) {
+    const sample: SessionMetrics = {
+      key: `${src}:s1`,
+      source: src,
+      sessionId: 's1',
+      title: 'Test session',
+      model: 'deepseek-v4.1-flash',
+      updatedAt: now - 3_600_000,
+      running: false,
+      turnCount: 12,
+      totals: { input: 50_000, cached: 4_200_000, cacheWrite: 0, output: 90_000, reasoning: 45_000, totalTokens: 4_340_000, cachePct: 99 },
+      latestTurn: {
+        turnIndex: 12,
+        startedAt: now - 3_610_000,
+        endedAt: now - 3_600_000,
+        model: 'deepseek-v4.1-flash',
+        input: 1200,
+        cached: 130_000,
+        cacheWrite: 0,
+        output: 4000,
+        reasoning: 2000,
+        ttftMs: 1600,
+        genMs: 14_000,
+        durMs: 15_600,
+        tps: 285.7,
+        live: false
+      },
+      latestContext: { input: 1200, cached: 130_000, cacheWrite: 0, output: 4000, reasoning: 2000, totalTokens: 135_200, cachePct: 99 },
+      avgTps: 285.7,
+      avgTtftMs: 1600,
+      turns: []
+    }
+    const ch = computeCacheHealth(sample, { nowMs: now, cacheTtlMinutes: 0, compactRecommendK: 120 })
+    for (const lang of ['en', 'zh'] as const) {
+      for (const preset of ['minimal', 'standard', 'full'] as const) {
+        const bar = formatStatusBarText(sample, 'session', true, lang, ch, preset)
+        assert.ok(bar.length <= STATUS_BAR_TEXT_MAX_LEN, `${src}/${lang}/${preset} bar too long (${bar.length}): ${bar}`)
+        if (lang === 'en') assert.doesNotMatch(bar, CJK_RE, `Stray CJK in EN bar: ${bar}`)
+      }
+      const tip = buildStatusBarTooltip(sample, 'session', 'focused-session', 'sidebar', 'wrasse', lang, ch, false)
+      assert.ok(tip.length <= STATUS_BAR_TOOLTIP_MAX_LEN, `${src}/${lang} tooltip too long (${tip.length})`)
+      if (lang === 'en') assert.doesNotMatch(tip, CJK_RE, `Stray CJK in EN tooltip: ${tip}`)
+    }
+  }
+
+  const cursorInfo = resolveFocusedAgentInfo('cursor')!
+  for (const lang of ['en', 'zh'] as const) {
+    const bar = formatStatusBarText(null, 'session', true, lang, null, 'full', undefined, cursorInfo)
+    assert.ok(bar.length <= STATUS_BAR_TEXT_MAX_LEN)
+    const tip = buildStatusBarTooltip(null, 'session', 'unsupported-agent', 'sidebar', 'wrasse', lang, null, false, cursorInfo)
+    assert.ok(tip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
+    if (lang === 'en') {
+      assert.doesNotMatch(bar, CJK_RE)
+      assert.doesNotMatch(tip, CJK_RE)
+    }
+  }
+})

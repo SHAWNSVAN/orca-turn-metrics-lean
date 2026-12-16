@@ -1,6 +1,12 @@
 import { isPathInside } from './adapters/common.ts'
 import { normalizeNativeIdVariants } from './orca-domain.ts'
-import type { AgentSource, FollowMode, SessionMetrics } from './protocol.ts'
+import {
+  resolveOrcaAgentDisplayName,
+  type AgentSource,
+  type FocusedAgentInfo,
+  type FollowMode,
+  type SessionMetrics
+} from './protocol.ts'
 
 export interface FocusedSessionHint {
   surface?: 'chat' | 'terminal' | null
@@ -44,6 +50,8 @@ export interface PickSessionOptions {
   terminalSessionMap?: Map<string, string>
   /** Optional provider recorded per terminalId from `agents.list`. */
   terminalProviderMap?: Map<string, AgentSource>
+  /** Optional raw agent/provider string recorded per terminalId from `agents.list` (including CLIs without local token logs). */
+  terminalRawProviderMap?: Map<string, string>
   /** Optional reconciled provider map keyed by lowercased native ID variant (or 'ambiguous' when multiple providers conflict in scope). */
   knownProviderByVariant?: Map<string, AgentSource | 'ambiguous'>
   lastEventSessionId?: string | null
@@ -54,6 +62,7 @@ export interface PickSessionOptions {
 export interface PickSessionResult {
   session: SessionMetrics | null
   followMode: FollowMode
+  focusedAgent?: FocusedAgentInfo | null
 }
 
 function asNonEmptyString(v: unknown): string | null {
@@ -64,13 +73,39 @@ export function normalizeAgentHint(agent?: string | null): AgentSource | null {
   if (!agent) return null
   const low = agent.toLowerCase().trim()
   if (low === 'antigravity' || low === 'agy') return 'antigravity'
-  if (low === 'claude' || low === 'claude-code') return 'claude'
+  if (low === 'claude' || low === 'claude-code' || low === 'claude-agent-teams') return 'claude'
   if (low === 'codex') return 'codex'
   if (low === 'opencode' || low === 'opencode2') return 'opencode'
   if (low === 'gemini' || low === 'gemini-cli') return 'gemini'
   if (low === 'pi') return 'pi'
   if (low === 'hermes' || low === 'hermes-agent') return 'hermes'
+  if (low === 'dsh' || low === 'deepseek-harness') return 'dsh'
+  if (low === 'zcode') return 'zcode'
+  if (low === 'copilot' || low === 'github-copilot') return 'copilot'
+  if (low === 'omp') return 'omp'
+  if (low === 'prime-agent' || low === 'prime') return 'prime-agent'
+  if (low === 'openclaw' || low === 'clawdbot') return 'openclaw'
+  if (low === 'qoder' || low === 'qoder-cn') return 'qoder'
+  if (low === 'kimi' || low === 'kimi-code') return 'kimi'
+  if (low === 'muse') return 'muse'
+  if (low === 'devin') return 'devin'
+  if (low === 'jcode') return 'jcode'
+  if (low === 'droid' || low === 'factory') return 'droid'
+  if (low === 'qwen-code' || low === 'qwen') return 'qwen-code'
   return null
+}
+
+export function resolveFocusedAgentInfo(rawAgent?: string | null): FocusedAgentInfo | null {
+  const clean = asNonEmptyString(rawAgent)
+  if (!clean) return null
+  const low = clean.toLowerCase()
+  const source = normalizeAgentHint(low)
+  return {
+    id: low,
+    name: resolveOrcaAgentDisplayName(low),
+    source,
+    hasLocalMetrics: source !== null
+  }
 }
 
 /**
@@ -211,8 +246,11 @@ export function isSessionInFocusedWorkspace(
   if (opts.exactWorkspaceEntries?.length) {
     if (
       opts.exactWorkspaceEntries.some((entry) => {
-        const prov = normalizeAgentHint(entry.provider)
-        if (prov && prov !== session.source) return false
+        const rawProv = asNonEmptyString(entry.provider)
+        if (rawProv) {
+          const prov = normalizeAgentHint(rawProv)
+          if (!prov || prov !== session.source) return false
+        }
         return matchesSessionId(session, entry.id)
       })
     ) {
@@ -237,18 +275,24 @@ function findByScopedEntries(
   entries: Array<{ id: string; provider?: string }>
 ): SessionMetrics | null {
   if (!entries.length || !sessions.length) return null
+  const poolForEntry = (entry: { id: string; provider?: string }): SessionMetrics[] => {
+    const rawProv = asNonEmptyString(entry.provider)
+    if (!rawProv) return sessions
+    const prov = normalizeAgentHint(rawProv)
+    return prov ? sessions.filter((s) => s.source === prov) : []
+  }
   // Pass 1: Global exact equality across provider-scoped entries
   for (const entry of entries) {
-    const prov = normalizeAgentHint(entry.provider)
-    const pool = prov ? sessions.filter((s) => s.source === prov) : sessions
+    const pool = poolForEntry(entry)
+    if (!pool.length) continue
     const exact = pool.filter((s) => matchesExactSessionId(s, entry.id))
     if (exact.length === 1) return exact[0]
     if (exact.length > 1) return null
   }
   // Pass 2: Unique abbreviated prefix match within entry's provider scope
   for (const entry of entries) {
-    const prov = normalizeAgentHint(entry.provider)
-    const pool = prov ? sessions.filter((s) => s.source === prov) : sessions
+    const pool = poolForEntry(entry)
+    if (!pool.length) continue
     const pref = pool.filter((s) => matchesPrefixSessionId(s, entry.id))
     if (pref.length === 1) return pref[0]
   }
@@ -328,6 +372,8 @@ export function pickActiveSession(
     return found
   }
 
+  const matchesFocus = (s: SessionMetrics): boolean => isSessionInFocusedWorkspace(s, opts)
+
   // 1. Official focused-session hint (PR #56974 / #44955 / #32012)
   if (opts.focusedHint) {
     const candidateIds: string[] = []
@@ -349,26 +395,40 @@ export function pickActiveSession(
     }
     pushCand(opts.focusedHint.orcaSessionId)
 
+    const rawFocusedAgent =
+      asNonEmptyString(opts.focusedHint.agent) ??
+      (opts.focusedHint.terminalId && opts.terminalRawProviderMap
+        ? asNonEmptyString(opts.terminalRawProviderMap.get(opts.focusedHint.terminalId))
+        : null) ??
+      (sameActiveTab ? asNonEmptyString(opts.activeTabProvider) : null)
+    const focusedAgent = resolveFocusedAgentInfo(rawFocusedAgent)
+
+    // Never drop an unrecognized / no-local-metrics Orca agent to null and let cwd fallback hijack it
+    // with another agent's session (e.g. showing Antigravity when Cursor or CodeBuddy is focused).
+    if (focusedAgent && !focusedAgent.hasLocalMetrics) {
+      return { session: null, followMode: 'unsupported-agent', focusedAgent }
+    }
+
     const termProvider =
       opts.focusedHint.terminalId && opts.terminalProviderMap
         ? opts.terminalProviderMap.get(opts.focusedHint.terminalId) ?? null
         : null
     const reconciledHint = resolveKnownProviders(candidateIds)
     const explicitOrTermSource =
-      normalizeAgentHint(opts.focusedHint.agent) ??
+      focusedAgent?.source ??
       termProvider ??
       (sameActiveTab ? normalizeAgentHint(opts.activeTabProvider) : null)
 
     // Keep genuinely ambiguous untagged IDs out of unrestricted fallback matching.
     if (explicitOrTermSource === null && reconciledHint === 'ambiguous') {
-      return { session: null, followMode: 'empty-chat' }
+      return { session: null, followMode: 'empty-chat', focusedAgent }
     }
 
     const hintSource: AgentSource | null =
       explicitOrTermSource ?? (reconciledHint !== 'ambiguous' ? reconciledHint : null)
 
     const matched = findByCandidateIds(sessions, candidateIds, hintSource)
-    if (matched) return { session: matched, followMode: 'focused-session' }
+    if (matched) return { session: matched, followMode: 'focused-session', focusedAgent }
 
     // If the user is explicitly focused on an Orca chat tab (or a known-provider session/terminal
     // with an explicit session ID) that has no recorded turns yet, show Empty/New Chat instead of
@@ -378,7 +438,22 @@ export function pickActiveSession(
         (opts.focusedHint.orcaSessionId || opts.focusedHint.providerSessionId)) ||
       (hintSource !== null && candidateIds.length > 0)
     ) {
-      return { session: null, followMode: 'empty-chat' }
+      return { session: null, followMode: 'empty-chat', focusedAgent }
+    }
+
+    // Focused terminal/agent with a known provider (e.g. `dsh` terminal before sessionId is reported):
+    // strictly constrain workspace matching to that exact provider; never hijack with another agent!
+    if (hintSource !== null) {
+      const sameSourceInFocus = sessions.filter((s) => s.source === hintSource && matchesFocus(s))
+      const runningSame = pickMostRecent(sameSourceInFocus.filter((s) => s.running))
+      if (runningSame) {
+        return { session: runningSame, followMode: 'workspace-active', focusedAgent }
+      }
+      const recentSame = pickMostRecent(sameSourceInFocus)
+      if (recentSame) {
+        return { session: recentSame, followMode: 'workspace-recent', focusedAgent }
+      }
+      return { session: null, followMode: 'empty-chat', focusedAgent }
     }
   }
 
@@ -386,14 +461,18 @@ export function pickActiveSession(
   // If the active open chat tab has no recorded native session/turns yet (brand-new empty chat),
   // stay on 0-token 'empty-chat' instead of leaking a sibling tab or another workspace.
   if (opts.activeTabOrcaSessionId) {
+    const tabAgent = resolveFocusedAgentInfo(opts.activeTabProvider)
+    if (tabAgent && !tabAgent.hasLocalMetrics) {
+      return { session: null, followMode: 'unsupported-agent', focusedAgent: tabAgent }
+    }
     const tabCandidates = [
       ...(opts.activeTabNativeIds || []),
       opts.activeTabOrcaSessionId
     ]
-    const explicitTabSource = normalizeAgentHint(opts.activeTabProvider)
+    const explicitTabSource = tabAgent?.source ?? null
     const reconciledTabSource = explicitTabSource ? null : resolveKnownProviders(tabCandidates)
     if (explicitTabSource === null && reconciledTabSource === 'ambiguous') {
-      return { session: null, followMode: 'empty-chat' }
+      return { session: null, followMode: 'empty-chat', focusedAgent: tabAgent }
     }
     const tabSource: AgentSource | null =
       explicitTabSource ?? (reconciledTabSource !== 'ambiguous' ? reconciledTabSource : null)
@@ -401,10 +480,11 @@ export function pickActiveSession(
     if (matched) {
       return {
         session: matched,
-        followMode: matched.running ? 'workspace-active' : 'focused-session'
+        followMode: matched.running ? 'workspace-active' : 'focused-session',
+        focusedAgent: tabAgent
       }
     }
-    return { session: null, followMode: 'empty-chat' }
+    return { session: null, followMode: 'empty-chat', focusedAgent: tabAgent }
   }
 
   // 3. Exact session mapped to this workspaceId in Orca's agent-session-domain.db (e.g. terminal tab or legacy Orca)
@@ -425,8 +505,6 @@ export function pickActiveSession(
       }
     }
   }
-
-  const matchesFocus = (s: SessionMetrics): boolean => isSessionInFocusedWorkspace(s, opts)
 
   // 4. Most recent agent.status.changed event inside the focused workspace
   if (opts.lastEventSessionId) {

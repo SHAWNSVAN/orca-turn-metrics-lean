@@ -1,5 +1,6 @@
+import fs from 'node:fs'
 import path from 'node:path'
-import type { SessionMetrics } from '../protocol.ts'
+import type { AgentSource, SessionMetrics } from '../protocol.ts'
 import {
   DirectoryDiscoveryCache,
   IncrementalJsonlCache,
@@ -8,7 +9,6 @@ import {
   cloneSessionMetrics,
   defaultHomeDir,
   extractCleanTitleFromParts,
-  normFsPath,
   normalizeModelName,
   parseAdapterPriorityQuery,
   parseIsoMs,
@@ -106,6 +106,20 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
   if (typeof row.sessionId === 'string' && row.sessionId) state.sessionId = row.sessionId
   else if (typeof row.session_id === 'string' && row.session_id) state.sessionId = row.session_id
 
+  if (row.type === 'workspace-directories' && !state.cwd && Array.isArray(row.directories)) {
+    const first = row.directories.find((d) => typeof d === 'string' && d.trim()) as string | undefined
+    if (first) state.cwd = first.trim()
+    return
+  }
+
+  if (row.type === 'runtime-config') {
+    markEventTs()
+    if (typeof row.model === 'string' && row.model.trim()) {
+      state.lastReqModel = row.model.trim()
+    }
+    return
+  }
+
   if (row.type === 'api-request') {
     markEventTs()
     const rid = typeof row.id === 'string' ? row.id : ''
@@ -202,62 +216,81 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
   if (ts) state.lastReqTs = ts
 }
 
-const claudeCache = new IncrementalJsonlCache<ClaudeParseState, SessionMetrics | null>({
-  maxEntries: 150,
-  createState: createClaudeState,
-  cloneState: cloneClaudeState,
-  feedLine: feedClaudeLine,
-  buildResult: (state, _filePath, mtimeMs) => {
-    const steps: RawStep[] = [...state.groups.values()].map((g) => {
-      const chunkSpan = g.lastTs > g.firstTs ? g.lastTs - g.firstTs : 0
-      const durMs = g.startTs
-        ? Math.max(g.firstTs, g.lastTs) - g.startTs
-        : chunkSpan > 0
-          ? chunkSpan
-          : null
-      const hasStreamSpan = chunkSpan >= 500
-      const ttftMs =
-        hasStreamSpan && g.startTs && g.firstTs >= g.startTs ? g.firstTs - g.startTs : null
-      const genMs = hasStreamSpan ? chunkSpan : durMs
-      return {
-        turnIndex: g.turnIndex,
-        startedAt: g.startTs || g.firstTs,
-        endedAt: Math.max(g.firstTs, g.lastTs),
-        model: g.model,
-        input: g.input,
-        cached: g.cached,
-        cacheWrite: g.cacheWrite,
-        output: g.output,
-        reasoning: g.reasoning,
-        ttftMs,
-        durMs,
-        genMs
-      }
-    })
-    const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, state.lastEventTs)
-    return buildSessionMetrics({
-      source: 'claude',
-      sessionId: state.sessionId,
-      title: resolveSessionTitle(state.title, state.cwd, `Claude ${state.sessionId.slice(0, 8)}`),
-      cwd: state.cwd,
-      branch: state.branch,
-      updatedAt,
-      running: Date.now() - updatedAt < 8000,
-      turnCount: state.turnCount,
-      steps
-    })
-  },
-  refreshHit: (session) =>
-    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
-})
+function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
+  return new IncrementalJsonlCache<ClaudeParseState, SessionMetrics | null>({
+    maxEntries: 150,
+    createState: createClaudeState,
+    cloneState: cloneClaudeState,
+    feedLine: feedClaudeLine,
+    buildResult: (state, _filePath, mtimeMs) => {
+      const steps: RawStep[] = [...state.groups.values()].map((g) => {
+        const chunkSpan = g.lastTs > g.firstTs ? g.lastTs - g.firstTs : 0
+        const durMs = g.startTs
+          ? Math.max(g.firstTs, g.lastTs) - g.startTs
+          : chunkSpan > 0
+            ? chunkSpan
+            : null
+        const hasStreamSpan = chunkSpan >= 500
+        const ttftMs =
+          hasStreamSpan && g.startTs && g.firstTs >= g.startTs ? g.firstTs - g.startTs : null
+        const genMs = hasStreamSpan ? chunkSpan : durMs
+        return {
+          turnIndex: g.turnIndex,
+          startedAt: g.startTs || g.firstTs,
+          endedAt: Math.max(g.firstTs, g.lastTs),
+          model: g.model,
+          input: g.input,
+          cached: g.cached,
+          cacheWrite: g.cacheWrite,
+          output: g.output,
+          reasoning: g.reasoning,
+          ttftMs,
+          durMs,
+          genMs
+        }
+      })
+      const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, state.lastEventTs)
+      return buildSessionMetrics({
+        source,
+        sessionId: state.sessionId,
+        title: resolveSessionTitle(
+          state.title,
+          state.cwd,
+          `${fallbackLabel} ${state.sessionId.slice(0, 8)}`
+        ),
+        cwd: state.cwd,
+        branch: state.branch,
+        updatedAt,
+        running: Date.now() - updatedAt < 8000,
+        turnCount: state.turnCount,
+        steps
+      })
+    },
+    refreshHit: (session) =>
+      cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
+  })
+}
+
+const claudeCache = createClaudeFamilyCache('claude', 'Claude')
+const qoderCache = createClaudeFamilyCache('qoder', 'Qoder CLI')
 
 const claudeDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const claudeInternalIdIndex = new InternalFileIdIndex(2048)
+const qoderDiscovery = new DirectoryDiscoveryCache(16, 10_000)
+const qoderInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const session = claudeCache.parse(filePath, mtimeMs)
   if (session?.sessionId) {
     claudeInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+  }
+  return session
+}
+
+export function parseQoderFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+  const session = qoderCache.parse(filePath, mtimeMs)
+  if (session?.sessionId) {
+    qoderInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
   }
   return session
 }
@@ -270,6 +303,9 @@ export function clearClaudeCache(): void {
   claudeCache.clear()
   claudeDiscovery.clear()
   claudeInternalIdIndex.clear()
+  qoderCache.clear()
+  qoderDiscovery.clear()
+  qoderInternalIdIndex.clear()
 }
 
 export function scanClaudeSessions(
@@ -278,12 +314,16 @@ export function scanClaudeSessions(
   maxAgeMs = 30 * 86_400_000,
   priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
-  const root = path.join(homeDir, '.claude', 'projects')
-  const cacheKey = rootsCacheKey('claude', [root])
+  const roots = [path.join(homeDir, '.claude', 'projects')]
+  const envDir = (process.env.CLAUDE_CONFIG_DIR ?? '').trim()
+  if (envDir) roots.unshift(path.join(envDir, 'projects'))
+  const existing = [...new Set(roots)].filter((r) => fs.existsSync(r))
+  if (!existing.length) return []
+  const cacheKey = rootsCacheKey('claude', existing)
   const { allFiles, recent, dirSig } = claudeDiscovery.scan(
     cacheKey,
-    [root],
-    (p) => p.endsWith('.jsonl'),
+    existing,
+    (p) => p.endsWith('.jsonl') && !p.replace(/\\/g, '/').includes('/subagents/'),
     limit,
     maxAgeMs
   )
@@ -304,6 +344,47 @@ export function scanClaudeSessions(
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseClaudeFile(item.file, item.mtimeMs)
+    if (s) out.push(s)
+  }
+  return out
+}
+
+export function scanQoderSessions(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
+): SessionMetrics[] {
+  const roots = [
+    path.join(homeDir, '.qoder', 'projects'),
+    path.join(homeDir, '.qoder-cn', 'projects')
+  ].filter((r) => fs.existsSync(r))
+  if (!roots.length) return []
+  const cacheKey = rootsCacheKey('qoder', roots)
+  const { allFiles, recent, dirSig } = qoderDiscovery.scan(
+    cacheKey,
+    roots,
+    (p) => p.endsWith('.jsonl') && !p.replace(/\\/g, '/').includes('/subagents/'),
+    limit,
+    maxAgeMs
+  )
+  const seenFiles = new Set(recent.map((r) => r.file))
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles,
+      seenFiles,
+      query,
+      discoveryCache: qoderDiscovery,
+      missScope: cacheKey,
+      dirSig,
+      internalIdIndex: qoderInternalIdIndex
+    })
+    recent.push(...extra)
+  }
+  const out: SessionMetrics[] = []
+  for (const item of recent) {
+    const s = parseQoderFile(item.file, item.mtimeMs)
     if (s) out.push(s)
   }
   return out

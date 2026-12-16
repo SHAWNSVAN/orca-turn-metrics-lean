@@ -73,7 +73,20 @@ const AGENT_FALLBACK_TTL: Record<AgentSource, { minutes: number; provider: strin
   codex: { minutes: 5, provider: 'Codex' },
   opencode: { minutes: 5, provider: 'OpenCode' },
   pi: { minutes: 5, provider: 'pi' },
-  hermes: { minutes: 5, provider: 'Hermes' }
+  hermes: { minutes: 5, provider: 'Hermes' },
+  dsh: { minutes: 60, provider: 'DeepSeek' },
+  zcode: { minutes: 5, provider: 'ZCode' },
+  copilot: { minutes: 5, provider: 'GitHub Copilot' },
+  omp: { minutes: 5, provider: 'OMP' },
+  'prime-agent': { minutes: 5, provider: 'Prime Agent' },
+  openclaw: { minutes: 5, provider: 'OpenClaw' },
+  qoder: { minutes: 5, provider: 'Qoder CLI' },
+  kimi: { minutes: 5, provider: 'Kimi' },
+  muse: { minutes: 5, provider: 'Muse' },
+  devin: { minutes: 5, provider: 'Devin' },
+  jcode: { minutes: 5, provider: 'Jcode' },
+  droid: { minutes: 5, provider: 'Droid' },
+  'qwen-code': { minutes: 5, provider: 'Qwen' }
 }
 
 export function resolveAutoCacheTtl(

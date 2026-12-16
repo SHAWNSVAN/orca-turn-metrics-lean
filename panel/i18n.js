@@ -48,6 +48,7 @@
         'workspace-recent': '当前会话',
         'empty-chat': '新对话',
         'workspace-empty': '新对话',
+        'unsupported-agent': '无本地日志',
         'global-fallback': '全局最近'
       },
       followBtn: '跟随工作区',
@@ -175,6 +176,7 @@
       noRecentSession: '暂未检测到近期会话',
       newChatPill: '新对话',
       newChatEmptyTitle: '当前为新建对话，发送第一条消息后开始统计',
+      unsupportedAgentFallback: '当前 Agent',
       statInput: '输入 / 未命中',
       statCached: '缓存命中',
       statOutput: '输出（含思考）',
@@ -219,6 +221,7 @@
         'workspace-recent': 'Workspace',
         'empty-chat': 'New Chat',
         'workspace-empty': 'New Chat',
+        'unsupported-agent': 'No Local Logs',
         'global-fallback': 'Recent'
       },
       followBtn: 'Follow',
@@ -346,6 +349,7 @@
       noRecentSession: 'No recent session detected',
       newChatPill: 'New Chat',
       newChatEmptyTitle: 'New chat — metrics will appear after your first message',
+      unsupportedAgentFallback: 'Active agent',
       statInput: 'Input (uncached)',
       statCached: 'Cache Hit',
       statOutput: 'Output (incl. thinking)',
@@ -561,6 +565,14 @@
     return lang === 'en'
       ? `No turns recorded yet (${wsName})`
       : `当前会话（${wsName}）暂无已记录回合`
+  }
+
+  function formatUnsupportedAgentTitle(agentName, lang) {
+    const d = dict(lang)
+    const name = typeof agentName === 'string' && agentName.trim() ? agentName.trim() : d.unsupportedAgentFallback
+    return lang === 'en'
+      ? `${name} does not write local token usage logs`
+      : `${name} 未向本地写入 Token 用量日志`
   }
 
   function formatSessionMeta(tokensStr, cachePct, turns, tpsStr, lang) {
@@ -855,6 +867,7 @@
     formatTurnSummary,
     formatSessionCount,
     formatEmptyWorkspaceTitle,
+    formatUnsupportedAgentTitle,
     formatSessionMeta,
     formatLangButton,
     formatDurationShort,
