@@ -184,6 +184,66 @@ function sortWorkspaceRecords(
   })
 }
 
+/** Ordered native IDs for a domain record (adopted id first, then provider handle chain newest-first). */
+function orderedNativeIdsOf(adoptedNativeId: unknown, parsed: Record<string, any>): string[] {
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  const push = (raw: unknown) => {
+    if (typeof raw !== 'string' || !raw.trim()) return
+    const val = raw.trim()
+    const low = val.toLowerCase()
+    if (seen.has(low)) return
+    seen.add(low)
+    ordered.push(val)
+  }
+  push(adoptedNativeId)
+  if (Array.isArray(parsed.providerHandleChain)) {
+    for (let i = parsed.providerHandleChain.length - 1; i >= 0; i--) {
+      const h = parsed.providerHandleChain[i]?.handle
+      if (!h || typeof h !== 'object') continue
+      push(h.nativeId)
+      push(h.sessionId)
+      push(h.threadId)
+    }
+  }
+  return ordered
+}
+
+/**
+ * Explicit Orca conversation name from record_json (`orca chat rename`
+ * writes conversationName + conversationNameSource='user' and never
+ * touches the agent's own session log, so adapters deriving titles from
+ * the first user message cannot see it).
+ */
+function conversationNameOf(parsed: Record<string, any>): HostSessionName | undefined {
+  const name =
+    typeof parsed.conversationName === 'string' && parsed.conversationName.trim()
+      ? parsed.conversationName.trim()
+      : undefined
+  if (!name) return undefined
+  const source =
+    typeof parsed.conversationNameSource === 'string' && parsed.conversationNameSource.trim()
+      ? parsed.conversationNameSource.trim()
+      : undefined
+  return { name, ...(source ? { source } : {}) }
+}
+
+/** Index a name by every id variant; a manual ('user') name beats an auto one, else first wins. */
+function indexConversationName(
+  into: Map<string, HostSessionName>,
+  ids: string[],
+  entry: HostSessionName
+): void {
+  for (const id of ids) {
+    for (const variant of normalizeNativeIdVariants(id)) {
+      const prev = into.get(variant)
+      if (!prev || (prev.source !== 'user' && entry.source === 'user')) {
+        into.set(variant, entry)
+      }
+    }
+  }
+}
+
 let cachedIndex: { sig: string; index: OrcaDomainIndex } | null = null
 
 function readProfileTabHints(appRoot: string): {
@@ -553,58 +613,15 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
             Number(parsed.createdAt || 0)
           )
 
-          // Build ordered native IDs (newest handle first)
-          const orderedNativeIds: string[] = []
-          const seenNid = new Set<string>()
-          const pushNativeId = (raw: unknown) => {
-            if (typeof raw !== 'string' || !raw.trim()) return
-            const val = raw.trim()
-            const low = val.toLowerCase()
-            if (seenNid.has(low)) return
-            seenNid.add(low)
-            orderedNativeIds.push(val)
-          }
+          const orderedNativeIds = orderedNativeIdsOf(row.adopted_native_id, parsed)
 
-          pushNativeId(row.adopted_native_id)
-          if (Array.isArray(parsed.providerHandleChain)) {
-            for (let i = parsed.providerHandleChain.length - 1; i >= 0; i--) {
-              const h = parsed.providerHandleChain[i]?.handle
-              if (!h || typeof h !== 'object') continue
-              pushNativeId(h.nativeId)
-              pushNativeId(h.sessionId)
-              pushNativeId(h.threadId)
-            }
-          }
-
-          // Explicit conversation name: `orca chat rename` writes
-          // record_json.conversationName (+ conversationNameSource='user')
-          // and never touches the agent's own session log, so adapters
-          // deriving titles from the first user message cannot see it.
-          // Index it by every id variant even when the workspace is
-          // unknown — the name is still the conversation's name.
-          const conversationName =
-            typeof parsed.conversationName === 'string' && parsed.conversationName.trim()
-              ? parsed.conversationName.trim()
-              : undefined
-          const conversationNameSource =
-            typeof parsed.conversationNameSource === 'string' && parsed.conversationNameSource.trim()
-              ? parsed.conversationNameSource.trim()
-              : undefined
-          if (conversationName) {
-            const entry: HostSessionName = {
-              name: conversationName,
-              ...(conversationNameSource ? { source: conversationNameSource } : {})
-            }
-            for (const id of [row.session_id, ...orderedNativeIds]) {
-              for (const variant of normalizeNativeIdVariants(id)) {
-                const prev = nameByIdVariant.get(variant)
-                // A manual ('user') name beats an auto-generated one for
-                // the same id; otherwise first record wins.
-                if (!prev || (prev.source !== 'user' && entry.source === 'user')) {
-                  nameByIdVariant.set(variant, entry)
-                }
-              }
-            }
+          // Index the explicit name by every id variant even when the
+          // workspace is unknown — the name is still the conversation's.
+          const nameEntry = conversationNameOf(parsed)
+          const conversationName = nameEntry?.name
+          const conversationNameSource = nameEntry?.source
+          if (nameEntry) {
+            indexConversationName(nameByIdVariant, [row.session_id, ...orderedNativeIds], nameEntry)
           }
           if (!wsId) continue
 
@@ -662,6 +679,154 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
   }
   cachedIndex = { sig, index }
   return index
+}
+
+/**
+ * Extra-root (WSL) session names.
+ *
+ * Smart Chat Namer renames WSL chats via `orca chat rename`, which writes
+ * conversationName into the WSL Orca DB (<wsl home>/.orca/
+ * agent-session-domain.db) — the PC-local DB this plugin indexes has zero
+ * WSL records, so renamed WSL titles never reached the panel and it kept
+ * showing first-message titles. For each extraHomeRoots root, read that
+ * root's name DB read-only over the same UNC path already used for logs.
+ *
+ * Names ONLY: records/workspace/active-tab data from extra DBs is never
+ * merged, so selection (防串台) cannot change. Reads are throttled to the
+ * 15s extra-root cadence — stat/open over \\wsl.localhost wakes the distro
+ * and must not ride the 3s poll. Missing/unreadable/locked DB keeps the
+ * last good names for that root and fails silent.
+ */
+export const EXTRA_NAME_DB_TTL_MS = 15_000
+
+export interface ExtraNameDbStatus {
+  root: string
+  /** Names currently held for this root (last good read when unreadable). */
+  nameCount: number
+  /** Epoch ms of the last actual read attempt; null = never attempted. */
+  lastReadAt: number | null
+  /** Whether the last attempt read the DB; null = never attempted. */
+  readable: boolean | null
+}
+
+export function extraNameDbPath(root: string): string {
+  // win32 join preserves the \\wsl.localhost UNC prefix for backslash roots.
+  const impl = root.includes('\\') ? path.win32 : path
+  return impl.join(root, '.orca', 'agent-session-domain.db')
+}
+
+/** Read conversation names from one domain DB. Throws on any failure; caller isolates per root. */
+function readDomainSessionNames(dbPath: string): Map<string, HostSessionName> {
+  const names = new Map<string, HostSessionName>()
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
+  const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+  try {
+    const rows = db
+      .prepare(
+        `SELECT session_id, adopted_native_id, record_json FROM agent_session_records`
+      )
+      .all() as Array<{
+      session_id: string
+      adopted_native_id: string | null
+      record_json: string
+    }>
+    for (const row of rows) {
+      let parsed: Record<string, any> = {}
+      try {
+        parsed = JSON.parse(row.record_json)
+      } catch {
+        continue
+      }
+      const entry = conversationNameOf(parsed)
+      if (!entry) continue
+      const ids = [row.session_id, ...orderedNativeIdsOf(row.adopted_native_id, parsed)]
+      indexConversationName(names, ids, entry)
+    }
+  } finally {
+    db.close()
+  }
+  return names
+}
+
+interface ExtraNameRootCache {
+  names: Map<string, HostSessionName>
+  status: ExtraNameDbStatus
+}
+
+let extraNameCache: {
+  key: string
+  at: number
+  byRoot: Map<string, ExtraNameRootCache>
+  names: Map<string, HostSessionName>
+  statuses: ExtraNameDbStatus[]
+} | null = null
+
+/** Force the next load to re-read (settings/workspace change), keeping last-good names. */
+export function invalidateExtraRootNameCache(): void {
+  if (extraNameCache) extraNameCache.at = 0
+}
+
+export function loadExtraRootSessionNames(
+  extraRoots: string[],
+  nowMs = Date.now()
+): { names: Map<string, HostSessionName>; statuses: ExtraNameDbStatus[] } {
+  const roots = [...new Set(extraRoots.filter((r) => typeof r === 'string' && r.trim()))]
+  const key = roots.join('\n')
+  if (extraNameCache && extraNameCache.key === key && nowMs - extraNameCache.at < EXTRA_NAME_DB_TTL_MS) {
+    return { names: extraNameCache.names, statuses: extraNameCache.statuses }
+  }
+  const prevByRoot = extraNameCache?.byRoot
+  const byRoot = new Map<string, ExtraNameRootCache>()
+  const names = new Map<string, HostSessionName>()
+  const statuses: ExtraNameDbStatus[] = []
+  for (const root of roots) {
+    const prev = prevByRoot?.get(root)
+    let rootNames: Map<string, HostSessionName>
+    let readable: boolean
+    try {
+      rootNames = readDomainSessionNames(extraNameDbPath(root))
+      readable = true
+    } catch {
+      // Missing/unreadable/locked (incl. WAL-over-UNC surprises): keep the
+      // last good names for this root, never break local titles/refresh.
+      rootNames = prev?.names ?? new Map()
+      readable = false
+    }
+    const status: ExtraNameDbStatus = {
+      root,
+      nameCount: rootNames.size,
+      lastReadAt: nowMs,
+      readable
+    }
+    byRoot.set(root, { names: rootNames, status })
+    statuses.push(status)
+    for (const [variant, entry] of rootNames) {
+      const existing = names.get(variant)
+      if (!existing || (existing.source !== 'user' && entry.source === 'user')) {
+        names.set(variant, entry)
+      }
+    }
+  }
+  extraNameCache = { key, at: nowMs, byRoot, names, statuses }
+  return { names, statuses }
+}
+
+/**
+ * Merge extra-root names under local names: PC-local wins every collision,
+ * extra DBs only fill gaps. Returns a new map; the cached local index map
+ * is never mutated (extra names must not become "local" for later merges).
+ */
+export function mergeSessionNames(
+  local: Map<string, HostSessionName> | undefined | null,
+  extra: Map<string, HostSessionName> | undefined | null
+): Map<string, HostSessionName> {
+  const merged = new Map(local ?? [])
+  if (extra) {
+    for (const [variant, entry] of extra) {
+      if (!merged.has(variant)) merged.set(variant, entry)
+    }
+  }
+  return merged
 }
 
 export function resolveWorkspaceDomainMatch(

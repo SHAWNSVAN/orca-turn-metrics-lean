@@ -1,6 +1,6 @@
 # 对话用量 Lean（Orca 插件）
 
-只显示**当前对话**的用量：面板一页看当前会话摘要（含最后对话时间）、回合明细（近 15 回合）；底部状态栏精简三项（上下文 tokens • 缓存% │ tok/s），点击展开面板。没有历史统计、热力图、项目/模型聚合、CSV 导出、刊例价。
+只显示**当前对话**的用量：面板一页看当前会话摘要（含最后对话时间）、回合明细（近 15 回合）；底部状态栏当前工作区 branch + 精简三项（`⎇ <branch> │ 上下文 tokens • 缓存% │ tok/s`），点击展开面板。没有历史统计、热力图、项目/模型聚合、CSV 导出、刊例价。
 
 基于 [lciop123/orca-turn-metrics](https://github.com/lciop123/orca-turn-metrics) v1.10.0（commit `310c12f`）裁剪，MIT。插件 id `turn-metrics-lean`，可与原版并存。
 
@@ -9,6 +9,8 @@
 - 聚焦会话锁定 / 防串台（selection + orca-domain 原样保留识别表）
 - pi（`~/.pi/agent/sessions/**/*.jsonl`）、codex（`~/.codex/sessions`）、hermes（`~/.hermes/state.db`，含 profiles 与 legacy JSONL）、opencode（`~/.local/share/opencode/opencode*.db`，含 OpenCode Go 会话）、mcode / MiniMax Code（`~/.minimax/v2/sessions/<年>/<月>/<日>/<会话>/messages.jsonl`，`MINIMAX_DATA_DIR` 可改；上游无此适配器，lean 版按公开日志格式新写，防御性解析、无 TTFT；工作区目录从同目录 `v2/sqlite/runtime-state.sqlite` 注册表只读补齐，否则聚焦匹配认不出它属于哪个 workspace）本地日志读取
 - 最后对话时间（绝对时间 + 相对时长，如 `21:43 · 12 分钟前`，随刷新更新；不再估算缓存窗口——见 v0.13.0）
+- 当前工作区 branch 一眼可见（状态栏 `⎇` 前缀 + 面板会话区全名；WSL 工作区在 Orca 里 branch 不直观，见 v0.14.0）
+- 会话名跟 Orca 改名（含 WSL 里改的名，见 v0.12.0 / v0.15.0）
 - magpie 后端归因（served 实际模型显示、换后端/兜底重试标注）
 - 思考占比、上下文占用（日志上报窗口时）、3 秒轮询（运行中 1 秒）
 
@@ -28,7 +30,7 @@ orca plugin dev load ./orca-turn-metrics-lean
 
 已装旧版的直接用新目录重装即可：插件 id 同为 `turn-metrics-lean`，按同 id 覆盖旧版。设置存于同 id 名下、预期保留，但重装后请到设置里确认 `extraHomeRoots` 还在（面板诊断行会显示当前生效值，未设置会明确提示）；丢了就按下面格式重填。不要新旧两个目录同时 dev load。
 
-要求 Orca >= 1.4.259。权限：storage:own、settings:own、workspace:read、agent:read（已去掉原版的 history:read）。纯本地只读日志，不联网。
+要求 Orca >= 1.4.259。权限：storage:own、settings:own、workspace:read、agent:read（已去掉原版的 history:read）。纯本地只读日志、`.git/HEAD` 与会话名库，不联网、不 spawn git。
 
 ## 已知限制
 
@@ -40,7 +42,7 @@ orca plugin dev load ./orca-turn-metrics-lean
 ## 开发
 
 ```bash
-npm test   # node --test，50 个用例（pi/codex/hermes/opencode/mcode 解析、防串台、最后对话时间、mcode 回合/工作区、额外日志根目录/WSL 回退回归）
+npm test   # node --test，69 个用例（pi/codex/hermes/opencode/mcode 解析、防串台、最后对话时间、当前工作区 branch、WSL 会话名库、mcode 回合/工作区、额外日志根目录/WSL 回退回归）
 ```
 
 ## v0.10.0
@@ -94,3 +96,17 @@ v9 自查修复（真机装 v9 前先装这版）：
 ## v0.13.0
 
 - **删缓存窗口估算，改记最后对话时间**：缓存保鲜预警全套移除（`cache-health` 判定、TTL 别名规则 `cacheTtlRules`、面板倒计时/「可能过期」文案、状态栏 warning tone、回合「疑似缓存失效」标记、/compact 建议与对应设置/RPC）。原因：DS 经 magpie 网关是自动前缀缓存（`cache_write=0`，DeepSeek 式磁盘缓存按未使用时间淘汰，无公开硬 TTL），实测空闲 664 秒（11.1 分钟）后命中率仍 96.5%，60 分钟窗口纯属估算、还误报过。窗口算不准，不如记事实：面板会话区显示**最后对话时间**（最后一轮的绝对时间 + 相对时长，如 `21:43 · 12 分钟前`，跨天带日期，随刷新更新），空闲多久自己判断。数据源是各适配器已有的最后 step/usage 时间（`lastTurnAt`，无时间戳时回退 `updatedAt`），五适配器统一走 `buildSessionMetrics`。状态栏三项不变，不塞时间。magpie 的 served 显示与换后端/兜底重试归因标注保留，只删 TTL 判定部分。旧设置键残留无害、不再读取。
+
+## v0.14.0
+
+- **当前工作区 branch 一眼可见**：状态栏加 `⎇ <branch> │` 前缀（branch 名超过 24 字符截断加 `…`，三项指标不变；无会话时显示 `⎇ <branch> │ —`，聚焦无本地日志 agent 也能看 branch），面板会话区加「当前工作区 branch」一行显示全名（无会话卡片同样显示）。只做当前 workspace 的 branch 一瞥，不做 Git 客户端（不装 orca-git-extension 那种全功能 Git 插件）。
+- **来源优先级**：宿主 API（`workspace.readContext` / `workspace.list`）上报的 branch 优先——worker 本来就拿到了、之前没渲染；宿主没上报时（WSL runtime 可能不上报，未实机验证）兜底直读 `.git/HEAD`：工作区路径是 Linux 形态 `/home/<user>/...` 时经 `extraHomeRoots` 的 UNC 根映射（`\\wsl.localhost\<发行版>\home\<user>` ↔ `/home/<user>`，WSL UNC 根可映射发行版内任意路径），UNC/盘符路径直读，Mac/Linux 本机 POSIX 路径直读；向上找 `.git`，`.git` 文件（linked worktree）的 `gitdir:` 相对/Linux 绝对路径同样重映射；detached HEAD 显示 `detached@<短 SHA>`。不 spawn git、不新增轮询：兜底读结果按工作区缓存 15 秒（与额外根扫描同节拍，不因状态栏把 WSL 发行版一直唤醒），切工作区立即失效重读，同工作区内 checkout 最多滞后 15 秒。
+- **防串台**：branch 永远是聚焦工作区自己的，绝不借选中/回退会话的；指标回退显示非当前会话时状态栏为 `⎇ <当前 branch> │ 非当前·<指标>`，`非当前·` 只修饰指标段，面板 branch 行明确标注「当前工作区」。
+- **未知时不占位**：branch 拿不到时状态栏整段省略、面板不显示该行，原因进面板诊断行（如 Linux 路径无法经 `extraHomeRoots` 映射、向上未找到 `.git`、HEAD 不可读），照诊断行排查即可。
+
+## v0.15.0
+
+- **WSL 改名跟得上**：Smart Chat Namer 在 WSL 里改的会话名写在 WSL 的 Orca 数据库（`~/.orca/agent-session-domain.db` 的 `conversationName`），插件在 PC 上只读本机那份库、里面没有 WSL 记录，面板就一直显示首条消息推导的旧名。现对每个 `extraHomeRoots` 根目录同路径只读其 `.orca/agent-session-domain.db`（UNC 形态 `\\wsl.localhost\<发行版>\home\<user>\.orca\agent-session-domain.db`），取 `conversationName`（含手动名 source）按 session id/别名合入现有标题优先级（手动名 > 自动名 > 宿主 API 标题 > 首条消息，不变）。
+- **只合名字**：额外根数据库的 workspace/活动 tab/打开标签数据一概不合，会话选择（防串台）逻辑零变化；id 撞车时本机名永远赢，额外根只填空，且不污染本机索引缓存。
+- **节拍与失败**：名库读取与额外根扫描同 15 秒节流（不每轮刷新 stat UNC 唤醒发行版），切工作区/改设置立即失效重读，所以手动改名最多约 15 秒跟上、切一下工作区更快；库缺失/不可读/被锁时保留该根上次读到的名字、静默不刷日志，面板诊断行显示「会话名库 N 个名字」或「会话名库不可读（保留 N 个名字）」。不 spawn orca CLI 轮询标题。
+- **真机待验**：SQLite 经 UNC 只读打开在 Windows 上的 WAL/锁行为（WSL 侧 Orca 正在写库时读到的是否最新、会不会偶发读失败——失败有保留上次名字兜底）；WSL 版 Orca 的 `.orca` 路径形态是否与诊断一致。

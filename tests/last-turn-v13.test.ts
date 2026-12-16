@@ -55,7 +55,7 @@ test('manifest: cache settings gone, leftover keys are simply unread', () => {
   for (const gone of ['enableCacheExpiryWarning', 'cacheTtlMinutes', 'cacheTtlRules', 'compactRecommendK']) {
     assert.ok(!keys.includes(gone), gone)
   }
-  assert.equal(manifest.version, '0.13.0')
+  assert.equal(manifest.version, '0.15.0')
 })
 
 test('panel renders 最后对话 absolute + relative, no cache card', async () => {

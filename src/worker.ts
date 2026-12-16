@@ -11,7 +11,10 @@ import {
 } from './adapters/common.ts'
 import {
   applyHostSessionTitles,
+  invalidateExtraRootNameCache,
+  loadExtraRootSessionNames,
   loadOrcaDomainIndex,
+  mergeSessionNames,
   normalizeNativeIdVariants,
   resolveWorkspaceDomainMatch,
   workspaceLookupKeys
@@ -30,6 +33,11 @@ import {
   type FocusedSessionHint,
   type ScopedPrefixBucket
 } from './selection.ts'
+import {
+  BRANCH_HEAD_CACHE_TTL_MS,
+  resolveFocusedBranch,
+  type BranchLookup
+} from './branch.ts'
 import {
   ALL_COLLAPSIBLE_SECTIONS,
   normalizeCollapsedSections,
@@ -240,6 +248,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pinnedKey: string | null = null
   let lastState: MetricsStatePayload | null = null
   const agentsListBackoff = new AgentsListBackoff()
+  // .git/HEAD branch fallback cache, keyed by workspace id+path+roots.
+  // Host-reported branch bypasses it (fresh every refresh). Invalidated
+  // on workspace.changed; TTL aligns with the extra-root scan cadence
+  // so UNC HEAD reads don't ride the 3s poll / wake the WSL distro.
+  let branchHeadCache: { key: string; at: number; lookup: BranchLookup } | null = null
   let lastSettingsSyncAt = 0
   let cachedOpenTarget: { bin: string; key: string } | null = null
   let lastEventWorkspaceId: string | null = null
@@ -606,7 +619,19 @@ export default function activate(orca: OrcaWorkerApi): void {
         focusedWorkspace = {
           id: ctx.workspaceId,
           name: ctx.displayName,
-          branch: ctx.branch
+          branch: ctx.branch,
+          // Defensive: readContext may carry the workspace path directly.
+          // workspace.list below overrides it when the id matches, but
+          // for WSL-runtime workspaces that match can miss, and the
+          // branch HEAD fallback needs a path.
+          path:
+            typeof (ctx as any).path === 'string'
+              ? (ctx as any).path
+              : typeof (ctx as any).cwd === 'string'
+                ? (ctx as any).cwd
+                : typeof (ctx as any).workspacePath === 'string'
+                  ? (ctx as any).workspacePath
+                  : undefined
         }
         if (Array.isArray((ctx as any).terminals)) {
           ctxTerminals = ((ctx as any).terminals as unknown[])
@@ -646,7 +671,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (wsList?.workspaces && focusedWorkspace?.id) {
           const match = wsList.workspaces.find((w) => w.id === focusedWorkspace?.id)
           if (match) {
-            focusedWorkspace.path = match.path
+            if (match.path) focusedWorkspace.path = match.path
             if (!focusedWorkspace.name) focusedWorkspace.name = match.project || match.name
             if (!focusedWorkspace.branch && match.branch) focusedWorkspace.branch = match.branch
             const normMatchPath = normFsPath(match.path)
@@ -1052,7 +1077,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   let broadcastState = (state: MetricsStatePayload): void => {
     if (stopped) return
-    state.statusBarText = formatStatusBarText(state.active, state.followMode)
+    state.statusBarText = formatStatusBarText(state.active, state.followMode, state.focusedWorkspace?.branch)
     state.statusBarTone = statusBarTone(state.active)
     pushStatusBar(state)
     const payload = cleanJson(state)
@@ -1070,7 +1095,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       config: cloneConfig(config),
       resolvedLanguage,
       pinnedKey,
-      statusBarText: formatStatusBarText(lastState.active, lastState.followMode),
+      statusBarText: formatStatusBarText(lastState.active, lastState.followMode, lastState.focusedWorkspace?.branch),
       statusBarTone: statusBarTone(lastState.active)
     }
     if (collapsedSectionsLoaded) {
@@ -1100,6 +1125,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           await syncSettings()
         }
         const domainIndex = loadOrcaDomainIndex(homeDir)
+        const effectiveExtraRoots = parseExtraHomeRoots(config.extraHomeRoots)
+        // Renamed WSL chats keep their name in the WSL Orca DB, which the
+        // PC-local domain index never sees. Merge extra-root names under
+        // local ones (local wins collisions, names only — selection data
+        // from extra DBs is never merged). Throttled to 15s in the loader.
+        const extraNames = loadExtraRootSessionNames(effectiveExtraRoots)
+        const mergedNames = mergeSessionNames(domainIndex.nameByIdVariant, extraNames.names)
         const {
           focusedWorkspace,
           focusedHint,
@@ -1115,6 +1147,44 @@ export default function activate(orca: OrcaWorkerApi): void {
           isSharedPathWorkspace,
           hostTitles
         } = await resolveHostContext(domainIndex)
+
+        // Focused workspace's branch, for the status-bar segment and the
+        // panel session area. Host-reported branch first; when the host
+        // reports none (WSL runtime may not), fall back to reading
+        // .git/HEAD via the extra-root UNC mapping. Always the focused
+        // workspace's own branch — never the selected/fallback
+        // session's (防串台). No git spawn, no new polling interval.
+        let branchNote: string | undefined
+        if (focusedWorkspace) {
+          const extraRootsForBranch = effectiveExtraRoots
+          const hostBranch =
+            typeof focusedWorkspace.branch === 'string' ? focusedWorkspace.branch.trim() : ''
+          let lookup: BranchLookup
+          if (hostBranch) {
+            lookup = { branch: hostBranch, source: 'host' }
+          } else {
+            const cacheKey =
+              `${focusedWorkspace.id || ''}|${focusedWorkspace.path || ''}|${extraRootsForBranch.join('\n')}`
+            if (
+              branchHeadCache &&
+              branchHeadCache.key === cacheKey &&
+              Date.now() - branchHeadCache.at < BRANCH_HEAD_CACHE_TTL_MS
+            ) {
+              lookup = branchHeadCache.lookup
+            } else {
+              lookup = resolveFocusedBranch(focusedWorkspace, extraRootsForBranch)
+              branchHeadCache = { key: cacheKey, at: Date.now(), lookup }
+            }
+          }
+          if (lookup.branch) {
+            focusedWorkspace.branch = lookup.branch
+            focusedWorkspace.branchSource = lookup.source ?? undefined
+          } else {
+            delete focusedWorkspace.branch
+            delete focusedWorkspace.branchSource
+            branchNote = lookup.note
+          }
+        }
 
         const domainMatch = resolveWorkspaceDomainMatch(focusedWorkspace?.id, domainIndex)
         const strictWorkspaceIsolation =
@@ -1164,7 +1234,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         // adapter's first-message title; re-applied every refresh so a
         // rename shows up next poll even though the session log (and its
         // mtime cache) never changed.
-        const titledSessions = applyHostSessionTitles(sessions, domainIndex.nameByIdVariant, hostTitles)
+        const titledSessions = applyHostSessionTitles(sessions, mergedNames, hostTitles)
         if (titledSessions !== sessions) {
           sessions.length = 0
           sessions.push(...titledSessions)
@@ -1172,7 +1242,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (config.enableMagpieAttribution) {
           enrichSessionsWithMagpie(
             sessions,
-            magpieRoutingDirs(homeDir, parseExtraHomeRoots(config.extraHomeRoots), config.magpieRoutingDir)
+            magpieRoutingDirs(homeDir, effectiveExtraRoots, config.magpieRoutingDir)
           )
         }
 
@@ -1211,21 +1281,24 @@ export default function activate(orca: OrcaWorkerApi): void {
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
 
-        const effectiveExtraRoots = parseExtraHomeRoots(config.extraHomeRoots)
         const scanStats = getExtraRootScanStats()
         const extraSessionCount = sessions.filter((x) => x.originRoot).length
         const diagnostics: DiagnosticsInfo = {
           extraHomeRoots: effectiveExtraRoots,
           roots: effectiveExtraRoots.map((root) => {
             const stat = scanStats.find((r) => r.root === root)
+            const nameStat = extraNames.statuses.find((r) => r.root === root)
             return {
               root,
               sessionCount: sessions.filter((x) => x.originRoot === root).length,
               lastScanAt: stat?.lastScanAt ?? null,
-              readable: stat?.readable ?? null
+              readable: stat?.readable ?? null,
+              nameCount: nameStat?.nameCount ?? 0,
+              nameDbReadable: nameStat?.readable ?? null
             }
           }),
           localSessionCount: sessions.length - extraSessionCount,
+          ...(branchNote ? { branchNote } : {}),
           ...(fallbackBlockedReason
             ? { fallbackNote: fallbackBlockedReason }
             : active && !active.originRoot && extraSessionCount > 0
@@ -1246,7 +1319,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           followMode,
           ...(focusedAgent ? { focusedAgent } : {}),
           active,
-          statusBarText: formatStatusBarText(active, followMode),
+          statusBarText: formatStatusBarText(active, followMode, focusedWorkspace?.branch),
           statusBarTone: statusBarTone(active),
           sessions: displaySessions,
           diagnostics,
@@ -1306,7 +1379,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...state,
       updatedAt: nowMs,
       stateSeq: ++stateSeq,
-      statusBarText: formatStatusBarText(state.active, state.followMode),
+      statusBarText: formatStatusBarText(state.active, state.followMode, state.focusedWorkspace?.branch),
       statusBarTone: statusBarTone(state.active)
     }
   }
@@ -1441,7 +1514,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               selectedKey: pinned.key,
               followMode: 'pinned',
               active: pinned,
-              statusBarText: formatStatusBarText(pinned, 'pinned'),
+              statusBarText: formatStatusBarText(pinned, 'pinned', lastState.focusedWorkspace?.branch),
               statusBarTone: statusBarTone(pinned)
             }
             broadcastState(lastState)
@@ -1599,13 +1672,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastEventWorkspaceId = nextWsId
       lastEventFocusedHint = extractFocusedSessionHint(ctx)
       lastEventFocusedHintAt = Date.now()
+      branchHeadCache = null
       invalidateExtraRootCache()
+      invalidateExtraRootNameCache()
       scheduleDebouncedRefresh(50)
     }),
     orca.settings.onDidChange(() => {
       const runSync = () =>
         syncSettings().then((applied) => {
           if (!applied || stopped) return
+          invalidateExtraRootNameCache()
           restartPollTimer()
           applyConfigToLastState()
           void refresh()

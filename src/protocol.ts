@@ -1,3 +1,5 @@
+import { truncateBranch, type BranchSource } from './branch.ts'
+
 export type AgentSource =
   | 'antigravity'
   | 'claude'
@@ -404,6 +406,10 @@ export interface RootScanDiagnostic {
   lastScanAt: number | null
   /** Whether the root directory existed/readable at last scan; null = not scanned yet. */
   readable: boolean | null
+  /** Conversation names held from this root's .orca name DB (last good read). */
+  nameCount?: number
+  /** Whether the last name-DB read succeeded; null = never attempted. */
+  nameDbReadable?: boolean | null
 }
 
 export interface DiagnosticsInfo {
@@ -413,6 +419,8 @@ export interface DiagnosticsInfo {
   localSessionCount: number
   /** Why extra-root (WSL) sessions are not being shown, when applicable. */
   fallbackNote?: string
+  /** Why the focused workspace's branch is unknown, when applicable. */
+  branchNote?: string
 }
 
 export interface MetricsStatePayload {
@@ -423,7 +431,9 @@ export interface MetricsStatePayload {
     id?: string
     name?: string
     path?: string
+    /** Focused workspace's branch (host-reported, or .git/HEAD fallback). */
     branch?: string
+    branchSource?: BranchSource
   } | null
   config: PluginConfig
   resolvedLanguage: ResolvedLanguage
@@ -488,15 +498,22 @@ export function fmtTps(tps: number | null | undefined, live = false): string {
 }
 
 /**
- * Compact status-bar line: context tokens, cache hit %, latest tok/s.
- * Deliberately three fields only — the full-field version wrapped to
- * three lines in Orca's bottom bar. No session renders a bare dash.
+ * Compact status-bar line: focused workspace's branch (when known),
+ * then context tokens, cache hit %, latest tok/s. The branch segment
+ * is the focused workspace's own — when metrics fall back to a
+ * non-current session the 非当前· prefix still attaches to the metrics
+ * fields only, never to the branch. Unknown branch omits the segment
+ * entirely (no placeholder). No session renders a bare dash after the
+ * branch segment, so the branch stays glanceable even for agents
+ * without local metrics.
  */
 export function formatStatusBarText(
   session: SessionMetrics | null,
-  followMode?: FollowMode | null
+  followMode?: FollowMode | null,
+  branch?: string | null
 ): string {
-  if (!session) return '—'
+  const branchSeg = branch && branch.trim() ? `⎇ ${truncateBranch(branch)} │ ` : ''
+  if (!session) return `${branchSeg}—`
   const ctx = session.latestContext
   const tokens = ctx?.totalTokens ?? session.totals.totalTokens
   const cachePct = ctx?.cachePct ?? session.totals.cachePct ??
@@ -509,7 +526,7 @@ export function formatStatusBarText(
   // Extra-root fallback numbers are NOT the focused workspace's; the panel
   // labels them 非当前工作区 and the status bar must not silently present
   // them as current-workspace usage.
-  return followMode === 'extra-root-fallback' ? `非当前·${line}` : line
+  return branchSeg + (followMode === 'extra-root-fallback' ? `非当前·${line}` : line)
 }
 
 export function statusBarTone(session: SessionMetrics | null): StatusBarTone {

@@ -3,9 +3,9 @@
   "manifestVersion": 2,
   "id": "turn-metrics-lean",
   "name": "对话用量 Lean",
-  "version": "0.13.0",
+  "version": "0.15.0",
   "execution": "trusted-worker",
-  "description": "当前对话用量（lean 版）：面板只显示当前 pi / codex / hermes / opencode / mcode 会话的 Token、缓存命中率、最后对话时间、回合、TTFT、tok/s 与思考占比，状态栏精简三项、无历史统计。基于 lciop123/orca-turn-metrics v1.10.0（310c12f）裁剪，mcode 适配器为 lean 版新增。",
+  "description": "当前对话用量（lean 版）：面板只显示当前 pi / codex / hermes / opencode / mcode 会话的 Token、缓存命中率、最后对话时间、回合、TTFT、tok/s 与思考占比，状态栏当前工作区 branch + 精简三项、无历史统计。基于 lciop123/orca-turn-metrics v1.10.0（310c12f）裁剪，mcode 适配器为 lean 版新增。",
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
   "engines": {
@@ -80,7 +80,7 @@
       {
         "key": "extraHomeRoots",
         "title": "Extra Log Home Roots / 额外日志根目录",
-        "description": "Comma-separated extra home directories to scan for agent logs, e.g. a WSL home from Windows: \\\\wsl.localhost\\Ubuntu\\home\\<user> (or \\\\wsl$\\Ubuntu\\home\\<user>). Scanned at most every 15s; missing paths are skipped silently. / 逗号分隔的额外 home 目录，如在 Windows 侧扫 WSL 的 home：\\\\wsl.localhost\\Ubuntu\\home\\<user>。最多每 15 秒扫一次，路径不存在静默跳过。 In the settings UI type it exactly as shown (two leading backslashes, single elsewhere); only hand-edited settings.json needs JSON escaping. After reinstalling/upgrading, confirm this value is still present. / 在设置 UI 里照示例原样填（开头两个反斜杠、其余单个）；只有手写 settings.json 才需要 JSON 转义。重装/升级后请确认该值还在。",
+        "description": "Comma-separated extra home directories to scan for agent logs, e.g. a WSL home from Windows: \\\\wsl.localhost\\Ubuntu\\home\\<user> (or \\\\wsl$\\Ubuntu\\home\\<user>). Scanned at most every 15s; missing paths are skipped silently. Each root's .orca/agent-session-domain.db is also read (names only, same 15s cadence) so renamed WSL chats show their new title. / 逗号分隔的额外 home 目录，如在 Windows 侧扫 WSL 的 home：\\\\wsl.localhost\\Ubuntu\\home\\<user>。最多每 15 秒扫一次，路径不存在静默跳过。每个根目录下的 .orca/agent-session-domain.db 也会只读会话名（同 15 秒节拍），WSL 里改过名的对话才能显示新名。 In the settings UI type it exactly as shown (two leading backslashes, single elsewhere); only hand-edited settings.json needs JSON escaping. After reinstalling/upgrading, confirm this value is still present. / 在设置 UI 里照示例原样填（开头两个反斜杠、其余单个）；只有手写 settings.json 才需要 JSON 转义。重装/升级后请确认该值还在。",
         "type": "string",
         "default": ""
       },

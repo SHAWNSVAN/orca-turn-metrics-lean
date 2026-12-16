@@ -60,10 +60,14 @@ function renderDiag(next) {
   } else {
     for (const r of (Array.isArray(d.roots) ? d.roots : [])) {
       const when = r.lastScanAt ? new Date(r.lastScanAt).toLocaleTimeString() : '未扫'
-      parts.push(`诊断：额外根 ${r.root} · 会话 ${r.sessionCount} · 上次扫描 ${when}${r.readable === false ? ' · 路径不可读' : ''}`)
+      const nameDb = r.nameDbReadable === false
+        ? ` · 会话名库不可读${r.nameCount ? `（保留 ${r.nameCount} 个名字）` : ''}`
+        : typeof r.nameCount === 'number' ? ` · 会话名库 ${r.nameCount} 个名字` : ''
+      parts.push(`诊断：额外根 ${r.root} · 会话 ${r.sessionCount} · 上次扫描 ${when}${r.readable === false ? ' · 路径不可读' : ''}${nameDb}`)
     }
   }
   parts.push(`本机会话 ${d.localSessionCount ?? 0}`)
+  if (d.branchNote) parts.push(d.branchNote)
   if (d.fallbackNote) parts.push(d.fallbackNote)
   el.hidden = false
   el.textContent = parts.join('；')
@@ -84,13 +88,21 @@ function render(next) {
   $('liveBadge').hidden = !(a && (a.running || a.latestTurn?.live))
 
 
+  // Focused workspace's branch, full name. Always the focused
+  // workspace's own — even when the metrics below fall back to a
+  // non-current session, this label must not read as that session's.
+  const fwBranch = typeof next.focusedWorkspace?.branch === 'string' ? next.focusedWorkspace.branch.trim() : ''
+  const branchMetric = fwBranch
+    ? `<div class="metric"><span class="k">当前工作区 branch</span><span class="v">⎇ ${esc(fwBranch)}</span></div>`
+    : ''
+
   if (!a) {
     const fa = next.focusedAgent
     $('groups').innerHTML = '<section class="card"><span class="muted">' +
       (fa && !fa.hasLocalMetrics
         ? `${esc(fa.name)} 无本地用量日志（lean 版只读 pi / codex / hermes / opencode / mcode），不显示其他会话的数字。`
         : '当前没有可显示的会话（pi / codex / hermes / opencode / mcode）。') +
-      '</span></section>'
+      '</span>' + branchMetric + '</section>'
     $('turns').innerHTML = '<span class="muted">—</span>'
     return
   }
@@ -105,7 +117,8 @@ function render(next) {
   const sessionGroup = group('会话',
     `<div class="session-name">${esc(a.title || a.sessionId || '未命名会话')}</div>` +
     `<div class="session-meta">${esc(a.source)} · ${esc(a.model || '模型未知')}${a.magpie?.served ? ' → ' + esc((a.magpie.provider ? a.magpie.provider + '/' : '') + a.magpie.served) : ''}${next.followMode === 'extra-root-fallback' ? ` · 非当前工作区（最近活跃${fmtAge(Math.max(a.updatedAt || 0, a.latestTurn?.endedAt || 0))}）` : ''}${a.originRoot ? ' · 来源 ' + esc(a.originRoot) : ''}</div>` +
-    metric('最后对话', fmtLastTurn(a.lastTurnAt || a.latestTurn?.endedAt || a.latestTurn?.startedAt || a.updatedAt)))
+    metric('最后对话', fmtLastTurn(a.lastTurnAt || a.latestTurn?.endedAt || a.latestTurn?.startedAt || a.updatedAt)) +
+    branchMetric)
 
   let usage = ''
   if (ctx) {
