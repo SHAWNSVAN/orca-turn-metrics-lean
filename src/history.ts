@@ -8,6 +8,7 @@ import {
   type AgentSource,
   type AgentUsageSummary,
   type DailyHeatmapCell,
+  type DailyModelBreakdown,
   type HistoryRange,
   type ModelUsageSummary,
   type ProjectUsageSummary,
@@ -428,6 +429,7 @@ export function buildUsageHistory(
     sessionKeys: Set<string>
     turns: number
     modelTokens: Map<string, number>
+    modelBreakdown: Map<string, { tokens: number; costUsd: number; hasOfficialRate: boolean }>
     costUsd: number
     pricedTokens: number
     unpricedTokens: number
@@ -545,6 +547,7 @@ export function buildUsageHistory(
           sessionKeys: new Set(),
           turns: 0,
           modelTokens: new Map(),
+          modelBreakdown: new Map(),
           costUsd: 0,
           pricedTokens: 0,
           unpricedTokens: 0,
@@ -562,7 +565,15 @@ export function buildUsageHistory(
       dAcc.turns += bTurns
       if (bTok > 0) {
         dAcc.modelTokens.set(modelName, (dAcc.modelTokens.get(modelName) || 0) + bTok)
+        let dModel = dAcc.modelBreakdown.get(modelName)
+        if (!dModel) {
+          dModel = { tokens: 0, costUsd: 0, hasOfficialRate: false }
+          dAcc.modelBreakdown.set(modelName, dModel)
+        }
+        dModel.tokens += bTok
         if (bucketCost != null) {
+          dModel.costUsd += bucketCost
+          dModel.hasOfficialRate = true
           dAcc.costUsd += bucketCost
           dAcc.pricedTokens += bTok
         } else {
@@ -730,6 +741,19 @@ export function buildUsageHistory(
     const dayModels = b
       ? [...b.modelTokens.entries()].sort((a, c) => c[1] - a[1]).map(([name]) => name)
       : []
+    const dayModelBreakdown: DailyModelBreakdown[] | undefined =
+      tok > 0 && b && b.modelBreakdown.size > 0
+        ? [...b.modelBreakdown.entries()]
+            .filter(([, entry]) => entry.tokens > 0)
+            .sort((a, c) => (c[1].tokens !== a[1].tokens ? c[1].tokens - a[1].tokens : a[0].localeCompare(c[0])))
+            .map(([name, entry]) => ({
+              model: name,
+              totalTokens: entry.tokens,
+              sharePct: Math.round((entry.tokens / tok) * 1000) / 10,
+              estimatedCostUsd: entry.hasOfficialRate ? entry.costUsd : null,
+              hasOfficialRate: entry.hasOfficialRate
+            }))
+        : undefined
     heatmapDays.push({
       date: dateKey,
       inputTokens: dIn,
@@ -742,6 +766,7 @@ export function buildUsageHistory(
       sessions: b?.sessionKeys.size || 0,
       turns: b?.turns || 0,
       models: dayModels,
+      ...(dayModelBreakdown ? { modelBreakdown: dayModelBreakdown } : {}),
       estimatedCostUsd: dCov.pricedTokens > 0 ? b!.costUsd : null,
       pricingCoverage: dCov,
       level: computeHeatmapLevel(tok, maxTokens, p25, p50, p75)

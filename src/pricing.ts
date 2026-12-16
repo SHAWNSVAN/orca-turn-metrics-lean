@@ -1,6 +1,13 @@
-import type { ModelPricePerM, PricingCoverage } from './protocol.ts'
+import {
+  normalizeModelName,
+  type ModelPricePerM,
+  type PricingCoverage,
+  type SessionCostModelBreakdown,
+  type SessionCostSummary,
+  type SessionMetrics
+} from './protocol.ts'
 
-export type { ModelPricePerM }
+export type { ModelPricePerM, SessionCostModelBreakdown, SessionCostSummary }
 
 /**
  * Private proxy/group/local prefixes that NEVER have official public API rates.
@@ -236,5 +243,148 @@ export function estimateColdVsWarmCost(
     coldCostUsd,
     warmCostUsd,
     extraCostUsd: Math.max(0, coldCostUsd - warmCostUsd)
+  }
+}
+
+const UNKNOWN_SESSION_MODEL_KEY = '未知模型'
+
+/**
+ * Computes consumed official vendor API cost for a single live session with exact parity
+ * to Usage History (`src/history.ts`): aggregates per-model across `usageBuckets`
+ * (pre-truncation, full session) plus any `unattributedUsage` residual, computes cache-read
+ * savings vs standard input price, and returns honest pricing coverage (never $0.00 when unpriced).
+ */
+export function computeSessionCostSummary(
+  session: SessionMetrics | null | undefined
+): SessionCostSummary | null {
+  if (!session) return null
+
+  const byModel = new Map<
+    string,
+    { input: number; cached: number; cacheWrite: number; output: number }
+  >()
+  const addSlice = (
+    rawModel: string | undefined,
+    input: number,
+    cached: number,
+    cacheWrite: number,
+    output: number
+  ): void => {
+    const sIn = Math.max(0, Number.isFinite(input) ? input : 0)
+    const sCached = Math.max(0, Number.isFinite(cached) ? cached : 0)
+    const sWrite = Math.max(0, Number.isFinite(cacheWrite) ? cacheWrite : 0)
+    const sOut = Math.max(0, Number.isFinite(output) ? output : 0)
+    if (sIn + sCached + sWrite + sOut <= 0) return
+    const key = normalizeModelName(rawModel) || UNKNOWN_SESSION_MODEL_KEY
+    let acc = byModel.get(key)
+    if (!acc) {
+      acc = { input: 0, cached: 0, cacheWrite: 0, output: 0 }
+      byModel.set(key, acc)
+    }
+    acc.input += sIn
+    acc.cached += sCached
+    acc.cacheWrite += sWrite
+    acc.output += sOut
+  }
+
+  const fallbackModel = session.model || session.latestTurn?.model
+
+  if (Array.isArray(session.usageBuckets)) {
+    for (const b of session.usageBuckets) {
+      addSlice(b.model, b.input, b.cached, b.cacheWrite, b.output)
+    }
+    if (session.unattributedUsage && session.unattributedUsage.totalTokens > 0) {
+      const u = session.unattributedUsage
+      addSlice(fallbackModel, u.input, u.cached, u.cacheWrite, u.output)
+    }
+  } else if (Array.isArray(session.turns) && session.turns.length > 0) {
+    let sumIn = 0
+    let sumCached = 0
+    let sumWrite = 0
+    let sumOut = 0
+    for (const t of session.turns) {
+      const tIn = Math.max(0, t.input || 0)
+      const tCached = Math.max(0, t.cached || 0)
+      const tWrite = Math.max(0, t.cacheWrite || 0)
+      const tOut = Math.max(0, t.output || 0)
+      sumIn += tIn
+      sumCached += tCached
+      sumWrite += tWrite
+      sumOut += tOut
+      addSlice(t.model || session.model, tIn, tCached, tWrite, tOut)
+    }
+    if (session.unattributedUsage && session.unattributedUsage.totalTokens > 0) {
+      const u = session.unattributedUsage
+      addSlice(fallbackModel, u.input, u.cached, u.cacheWrite, u.output)
+    } else if (session.totals) {
+      const remIn = Math.max(0, (session.totals.input || 0) - sumIn)
+      const remCached = Math.max(0, (session.totals.cached || 0) - sumCached)
+      const remWrite = Math.max(0, (session.totals.cacheWrite || 0) - sumWrite)
+      const remOut = Math.max(0, (session.totals.output || 0) - sumOut)
+      addSlice(fallbackModel, remIn, remCached, remWrite, remOut)
+    }
+  } else if (session.totals) {
+    addSlice(
+      fallbackModel,
+      session.totals.input,
+      session.totals.cached,
+      session.totals.cacheWrite,
+      session.totals.output
+    )
+  }
+
+  const models: SessionCostModelBreakdown[] = []
+  let totalCostUsd = 0
+  let totalSavedUsd = 0
+  let pricedTokens = 0
+  let unpricedTokens = 0
+  let unpricedModelCount = 0
+
+  for (const [model, acc] of byModel.entries()) {
+    const tok = acc.input + acc.cached + acc.cacheWrite + acc.output
+    if (tok <= 0) continue
+    const price = model === UNKNOWN_SESSION_MODEL_KEY ? null : lookupModelPrice(model)
+    const cost = price ? estimateCostUsd(model, acc.input, acc.cached, acc.cacheWrite, acc.output) : null
+    const saved =
+      price && acc.cached > 0
+        ? (acc.cached * Math.max(0, price.input - price.cached)) / 1_000_000
+        : 0
+    if (cost != null) {
+      totalCostUsd += cost
+      totalSavedUsd += saved
+      pricedTokens += tok
+    } else {
+      unpricedTokens += tok
+      unpricedModelCount += 1
+    }
+    models.push({
+      model,
+      totalTokens: tok,
+      estimatedCostUsd: cost,
+      savedUsd: Number.isFinite(saved) ? saved : 0,
+      hasPublicRate: Boolean(price),
+      officialRate: price
+    })
+  }
+
+  models.sort((a, b) => {
+    if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens
+    return a.model.localeCompare(b.model)
+  })
+
+  const totalTokens = pricedTokens + unpricedTokens
+  const pricingCoverage = computePricingCoverage(pricedTokens, unpricedTokens, unpricedModelCount)
+  const primaryPriced = models.find((m) => m.hasPublicRate && m.officialRate)
+
+  return {
+    estimatedCostUsd: pricedTokens > 0 ? totalCostUsd : null,
+    savedUsd: pricedTokens > 0 && Number.isFinite(totalSavedUsd) ? totalSavedUsd : 0,
+    pricedTokens,
+    totalTokens,
+    pricingCoverage,
+    hasUnpricedModels: unpricedModelCount > 0,
+    officialRate: primaryPriced?.officialRate ?? null,
+    ...(primaryPriced ? { primaryModel: primaryPriced.model } : {}),
+    models
   }
 }

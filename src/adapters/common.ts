@@ -957,7 +957,9 @@ export function cleanTitle(raw?: string | null, fallback = '未命名会话'): s
 const PURE_SYMBOL_LINE_RE = /^[\p{P}\p{S}\s]+$/u
 const XML_TAG_NAME_RE = /^[A-Za-z_][A-Za-z0-9_:-]*$/
 const MAIL_HEADER_DIVIDER_RE = /^[─━\-=]{2,}\s*From:/i
+const ORCA_CHAT_INDEX_LINE_RE = /^chat:[0-9a-f-]{8,}\b/i
 const MAX_WRAPPER_SCAN_LEN = 320
+const MAX_ORCA_WRAPPER_SCAN_LEN = 4096
 
 /**
  * Strictly linear-time O(n) check for a standalone XML/HTML tag line (e.g. `<USER_REQUEST>` or `</tag>`).
@@ -1012,6 +1014,11 @@ const DOC_UPDATE_BRACKET_INNER_RE = /^Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEA
 const MEDIA_META_BRACKET_INNER_RE =
   /^(?:Image|Attachment|Attached|File|Context)(?:\s*#\d+|\s+\d+|\s*:[\s\S]*)?$/i
 
+function isOrcaOrDocBracketLead(afterOpenBracket: string): boolean {
+  const probe = afterOpenBracket.slice(0, 64).trimStart()
+  return ORCA_BRACKET_INNER_RE.test(probe) || DOC_UPDATE_BRACKET_INNER_RE.test(probe)
+}
+
 function isDocumentedWrapperBracket(inner: string): boolean {
   const trimmed = inner.trim()
   if (!trimmed) return false
@@ -1023,14 +1030,80 @@ function isDocumentedWrapperBracket(inner: string): boolean {
 }
 
 /**
+ * Strips a leading `<<< ... >>>` fence block (single-line or multiline) in linear O(n) time.
+ * When `treatUnclosedAsNoise` is true (e.g. a fenced block immediately following an `[Orca: ...]`
+ * preamble that may have been truncated in a compact transcript), an unclosed `<<<` consumes
+ * the rest of the text so injected chat summaries never leak as titles.
+ */
+function stripFencedChevronBlock(
+  input: string,
+  treatUnclosedAsNoise: boolean
+): { text: string; stripped: boolean } {
+  if (!input.startsWith('<<<')) return { text: input, stripped: false }
+
+  const firstNl = input.indexOf('\n')
+  const firstLine = firstNl >= 0 ? input.slice(3, firstNl) : input.slice(3)
+
+  // Single-line `<<< ... >>>` fence
+  const sameLineEnd = firstLine.indexOf('>>>')
+  if (sameLineEnd >= 0 && sameLineEnd + 6 <= MAX_WRAPPER_SCAN_LEN) {
+    return { text: input.slice(3 + sameLineEnd + 3).trimStart(), stripped: true }
+  }
+
+  // Multiline fenced block starting with `<<<` on its own line (or immediately after `[Orca: ...]`)
+  if (firstLine.trim() === '' || treatUnclosedAsNoise) {
+    let searchFrom = firstNl >= 0 ? firstNl : 3
+    while (searchFrom < input.length) {
+      const markerIdx = input.indexOf('\n>>>', searchFrom)
+      if (markerIdx < 0) break
+      const afterMarker = markerIdx + 4
+      const lineEnd = input.indexOf('\n', afterMarker)
+      const tail = lineEnd >= 0 ? input.slice(afterMarker, lineEnd) : input.slice(afterMarker)
+      if (tail.trim() === '') {
+        const nextPos = lineEnd >= 0 ? lineEnd + 1 : input.length
+        return { text: input.slice(nextPos).trimStart(), stripped: true }
+      }
+      searchFrom = afterMarker
+    }
+    if (treatUnclosedAsNoise) {
+      return { text: '', stripped: true }
+    }
+  }
+
+  return { text: input, stripped: false }
+}
+
+/**
  * Linear-time O(n) leading wrapper prefix stripper (no quadratic regex backtracking).
- * Only strips documented wrapper envelopes at the start of text/line so legitimate
- * bracketed code titles like `[ContextMenu]` or `[FileNotFoundError] 如何处理？` remain intact.
+ * Strips documented `[Orca: ...]` / `[Your MEMORY.md ...]` preambles (including multiline or
+ * truncated ones and any immediately following `<<< ... >>>` fenced block) while preserving
+ * legitimate bracketed code titles like `[ContextMenu]` or `[FileNotFoundError] 如何处理？`.
  */
 function stripLeadingWrapperPrefixes(input: string): string {
   let s = input.trimStart()
   while (s) {
     if (s.charCodeAt(0) === 0x5b /* '[' */) {
+      const rest = s.slice(1)
+      if (isOrcaOrDocBracketLead(rest)) {
+        const searchEnd = Math.min(s.length, MAX_ORCA_WRAPPER_SCAN_LEN)
+        const closeIdx = s.indexOf(']', 1)
+        if (closeIdx > 0 && closeIdx < searchEnd) {
+          s = s.slice(closeIdx + 1).trimStart()
+          const fenced = stripFencedChevronBlock(s, true)
+          if (fenced.stripped) s = fenced.text
+          continue
+        }
+        // Unclosed/truncated `[Orca: ...` block (e.g. compact transcript truncation):
+        // skip through the next blank-line paragraph break, or drop the entire system block.
+        const paraBreak = s.indexOf('\n\n')
+        if (paraBreak >= 0) {
+          s = s.slice(paraBreak + 2).trimStart()
+          const fenced = stripFencedChevronBlock(s, true)
+          if (fenced.stripped) s = fenced.text
+          continue
+        }
+        return ''
+      }
       const searchEnd = Math.min(s.length, MAX_WRAPPER_SCAN_LEN)
       const closeIdx = s.indexOf(']', 1)
       if (closeIdx > 0 && closeIdx < searchEnd) {
@@ -1043,11 +1116,9 @@ function stripLeadingWrapperPrefixes(input: string): string {
       break
     }
     if (s.startsWith('<<<')) {
-      const nlIdx = s.indexOf('\n')
-      const limit = nlIdx >= 0 ? Math.min(nlIdx, MAX_WRAPPER_SCAN_LEN) : Math.min(s.length, MAX_WRAPPER_SCAN_LEN)
-      const endIdx = s.indexOf('>>>', 3)
-      if (endIdx >= 3 && endIdx + 3 <= limit) {
-        s = s.slice(endIdx + 3).trimStart()
+      const fenced = stripFencedChevronBlock(s, false)
+      if (fenced.stripped) {
+        s = fenced.text
         continue
       }
       break
@@ -1126,6 +1197,8 @@ export function isNoiseTitleCandidate(text: string): boolean {
   if (isPureXmlTagLine(s)) return true
   if (s.startsWith('```')) return true
   if (MAIL_HEADER_DIVIDER_RE.test(s)) return true
+  if (ORCA_CHAT_INDEX_LINE_RE.test(s)) return true
+  if (s.charCodeAt(0) === 0x5b && isOrcaOrDocBracketLead(s.slice(1))) return true
   for (const re of BOOTSTRAP_NOISE_PREFIX_RES) {
     if (re.test(s)) return true
   }

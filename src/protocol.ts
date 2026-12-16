@@ -431,6 +431,30 @@ export interface PricingCoverage {
   coveragePct: number
 }
 
+export interface SessionCostModelBreakdown {
+  model: string
+  totalTokens: number
+  estimatedCostUsd: number | null
+  savedUsd: number
+  hasPublicRate: boolean
+  officialRate: ModelPricePerM | null
+}
+
+export interface SessionCostSummary {
+  estimatedCostUsd: number | null
+  savedUsd: number
+  pricedTokens: number
+  totalTokens: number
+  pricingCoverage: PricingCoverage
+  hasUnpricedModels: boolean
+  /** Official per-1M unit rate for the primary priced model in this session, if any. */
+  officialRate: ModelPricePerM | null
+  /** Primary model name associated with `officialRate`. */
+  primaryModel?: string
+  /** Per-model breakdown ordered by token volume descending. */
+  models: SessionCostModelBreakdown[]
+}
+
 export interface SessionMetrics {
   key: string
   source: AgentSource
@@ -507,6 +531,8 @@ export interface MetricsStatePayload {
   /** Focused Orca agent identity when known (used for honest empty/unsupported-metrics display). */
   focusedAgent?: FocusedAgentInfo | null
   active: SessionMetrics | null
+  /** Consumed official API cost estimate for the active live session (parity with Usage History). */
+  activeCost?: SessionCostSummary | null
   cacheHealth: CacheHealthInfo
   sessions: SessionMetrics[]
   /** Persisted collapsed section IDs in Live Session view (stored via plugin storage:own). */
@@ -515,6 +541,14 @@ export interface MetricsStatePayload {
   valueDisplayMode?: ValueDisplayMode
   statusBarText: string
   statusBarTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+}
+
+export interface DailyModelBreakdown {
+  model: string
+  totalTokens: number
+  sharePct: number
+  estimatedCostUsd: number | null
+  hasOfficialRate: boolean
 }
 
 export interface DailyHeatmapCell {
@@ -529,6 +563,8 @@ export interface DailyHeatmapCell {
   sessions: number
   turns: number
   models: string[]
+  /** Per-model breakdown for non-zero days (omitted on zero-token days to keep payloads lean). */
+  modelBreakdown?: DailyModelBreakdown[]
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
   level: 0 | 1 | 2 | 3 | 4

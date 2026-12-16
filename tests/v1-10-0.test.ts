@@ -32,7 +32,8 @@ import { clearZcodeCache, scanZcodeSessions } from '../src/adapters/zcode.ts'
 import { computeCacheHealth } from '../src/cache-health.ts'
 import { buildUsageHistory } from '../src/history.ts'
 import { buildStatusBarTooltip } from '../src/i18n.ts'
-import { estimateCostUsd, lookupModelPrice } from '../src/pricing.ts'
+import { computeSessionCostSummary, estimateCostUsd, lookupModelPrice } from '../src/pricing.ts'
+import { extractCleanSessionTitle } from '../src/adapters/common.ts'
 import {
   ALL_SOURCES,
   ORCA_TUI_AGENT_NAMES,
@@ -1319,4 +1320,385 @@ test('v1.10.0 review regression #4: Antigravity branch-naming filter rejects exa
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true })
   }
+})
+
+test('v1.10.0 polish #1: Live Session official API cost matches Usage History across single/multi-model/unpriced & honors tokens-only mode', () => {
+  const now = Date.now()
+  const today = new Date(now)
+  const dateKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+
+  // 1. Single-model priced session (DeepSeek V4.1-Flash with 99% cache hit)
+  const singleSess: SessionMetrics = {
+    key: 'dsh:live-cost-1',
+    source: 'dsh',
+    sessionId: 'live-cost-1',
+    title: 'DSH cost parity',
+    cwd: '/proj/wrasse',
+    model: 'deepseek-flash',
+    updatedAt: now,
+    running: false,
+    turnCount: 3,
+    totals: {
+      input: 40_000,
+      cached: 4_200_000,
+      cacheWrite: 0,
+      output: 100_000,
+      reasoning: 0,
+      totalTokens: 4_340_000,
+      cachePct: 99
+    },
+    latestTurn: null,
+    latestContext: null,
+    avgTps: 280,
+    avgTtftMs: 1100,
+    turns: [],
+    usageBuckets: [
+      {
+        date: dateKey,
+        model: 'deepseek-flash',
+        input: 40_000,
+        cached: 4_200_000,
+        cacheWrite: 0,
+        output: 100_000,
+        reasoning: 0,
+        totalTokens: 4_340_000,
+        turns: 3,
+        calls: 5
+      }
+    ]
+  }
+  const singleCost = computeSessionCostSummary(singleSess)!
+  const singleHist = buildUsageHistory([singleSess], '365d', now)
+  assert.ok(singleCost)
+  assert.equal(singleCost.pricingCoverage.coveragePct, 100)
+  assert.equal(singleCost.hasUnpricedModels, false)
+  assert.equal(singleCost.pricedTokens, 4_340_000)
+  assert.ok(singleCost.estimatedCostUsd != null && singleHist.estimatedCostUsd != null)
+  assert.ok(Math.abs(singleCost.estimatedCostUsd - singleHist.estimatedCostUsd) < 1e-12)
+  // Cache savings: 4.2M * (0.3 - 0.006) / 1M = $1.2348
+  assert.ok(Math.abs(singleCost.savedUsd - (4_200_000 * (0.3 - 0.006)) / 1_000_000) < 1e-9)
+  assert.deepEqual(singleCost.officialRate, lookupModelPrice('deepseek-flash'))
+
+  // 2. Multi-model mixed priced + unpriced session (must NOT apply only last model rate!)
+  const mixedSess: SessionMetrics = {
+    key: 'opencode:live-cost-mixed',
+    source: 'opencode',
+    sessionId: 'live-cost-mixed',
+    title: 'Multi-model session',
+    cwd: '/proj/multi',
+    model: 'local/qwen2.5:free',
+    updatedAt: now,
+    running: false,
+    turnCount: 3,
+    totals: {
+      input: 1_500_000,
+      cached: 500_000,
+      cacheWrite: 0,
+      output: 300_000,
+      reasoning: 0,
+      totalTokens: 2_300_000,
+      cachePct: 25
+    },
+    latestTurn: null,
+    latestContext: null,
+    avgTps: 60,
+    avgTtftMs: 500,
+    turns: [],
+    usageBuckets: [
+      {
+        date: dateKey,
+        model: 'claude-sonnet-4-5',
+        input: 500_000,
+        cached: 500_000,
+        cacheWrite: 0,
+        output: 100_000,
+        reasoning: 0,
+        totalTokens: 1_100_000,
+        turns: 1,
+        calls: 1
+      },
+      {
+        date: dateKey,
+        model: 'gpt-5.4',
+        input: 500_000,
+        cached: 0,
+        cacheWrite: 0,
+        output: 100_000,
+        reasoning: 0,
+        totalTokens: 600_000,
+        turns: 1,
+        calls: 1
+      },
+      {
+        date: dateKey,
+        model: 'local/qwen2.5:free',
+        input: 500_000,
+        cached: 0,
+        cacheWrite: 0,
+        output: 100_000,
+        reasoning: 0,
+        totalTokens: 600_000,
+        turns: 1,
+        calls: 1
+      }
+    ]
+  }
+  const mixedCost = computeSessionCostSummary(mixedSess)!
+  const mixedHist = buildUsageHistory([mixedSess], '365d', now)
+  const expectedMixed =
+    (estimateCostUsd('claude-sonnet-4-5', 500_000, 500_000, 0, 100_000) || 0) +
+    (estimateCostUsd('gpt-5.4', 500_000, 0, 0, 100_000) || 0)
+  assert.ok(Math.abs((mixedCost.estimatedCostUsd || 0) - expectedMixed) < 1e-12)
+  assert.ok(Math.abs((mixedCost.estimatedCostUsd || 0) - (mixedHist.estimatedCostUsd || 0)) < 1e-12)
+  assert.equal(mixedCost.pricedTokens, 1_700_000)
+  assert.equal(mixedCost.totalTokens, 2_300_000)
+  assert.equal(mixedCost.pricingCoverage.coveragePct, Math.round((1_700_000 / 2_300_000) * 100))
+  assert.equal(mixedCost.hasUnpricedModels, true)
+
+  // 3. 100% unpriced model: MUST return estimatedCostUsd: null (never $0.00!)
+  const unpricedSess: SessionMetrics = {
+    ...singleSess,
+    key: 'opencode:live-cost-unpriced',
+    sessionId: 'live-cost-unpriced',
+    model: 'group/nyro-gpt',
+    usageBuckets: [
+      {
+        date: dateKey,
+        model: 'group/nyro-gpt',
+        input: 100_000,
+        cached: 0,
+        cacheWrite: 0,
+        output: 20_000,
+        reasoning: 0,
+        totalTokens: 120_000,
+        turns: 1,
+        calls: 1
+      }
+    ]
+  }
+  const unpricedCost = computeSessionCostSummary(unpricedSess)!
+  assert.equal(unpricedCost.estimatedCostUsd, null)
+  assert.equal(unpricedCost.pricedTokens, 0)
+  assert.equal(unpricedCost.pricingCoverage.coveragePct, 0)
+  assert.equal(unpricedCost.hasUnpricedModels, true)
+
+  // 4. Verify i18n formatting helpers for EN & ZH (0 CJK in EN, honest unpriced copy, no $0.00)
+  const i18nSrc = fs.readFileSync(path.join(REPO_DIR, 'panel', 'i18n.js'), 'utf8')
+  const ctx: any = { globalThis: {} }
+  vm.runInNewContext(i18nSrc, ctx)
+  const I18N = ctx.globalThis.TurnMetricsI18n
+  const fmtTok = (n: number) => `${Math.round(n / 1000)}k`
+  const fmtUsd = (u: number) => (u < 0.01 ? '<$0.01' : `$${u.toFixed(2)}`)
+  const enTip = I18N.formatLiveCostTooltip(singleCost, fmtTok, fmtUsd, 'en')
+  const zhTip = I18N.formatLiveCostTooltip(singleCost, fmtTok, fmtUsd, 'zh')
+  assert.ok(!/[\u4e00-\u9fff]/.test(enTip), `EN live cost tooltip must have 0 CJK: ${enTip}`)
+  assert.ok(enTip.includes('$0.3') && enTip.includes('$0.006') && enTip.includes('$1.2'))
+  assert.ok(zhTip.includes('输入 $0.3') && zhTip.includes('缓存读 $0.006') && zhTip.includes('输出 $1.2'))
+  assert.ok(I18N.formatLiveCostSaved('$1.23', 'en') === 'Saved $1.23')
+  assert.ok(I18N.formatLiveCostSaved('$1.23', 'zh') === '缓存已省 $1.23')
+  assert.equal(I18N.formatLiveCostCoverageShort(74, 'en'), '74% priced')
+  assert.equal(I18N.formatLiveCostCoverageShort(74, 'zh'), '覆盖 74%')
+  assert.ok(!I18N.formatLiveCostTooltip(unpricedCost, fmtTok, fmtUsd, 'en').includes('0.00$'))
+})
+
+test('v1.10.0 polish #2: Antigravity title denoising strips [Orca: ...] + <<< chat:<uuid> ... >>> blocks and scans to real human turn', () => {
+  clearAntigravityCache()
+  const tmpHome = makeTempDir('tm-v110-orca-titles-')
+  try {
+    const nowIso = new Date().toISOString()
+
+    // 1. Multi-turn chat where Turn 1 is a >440-char [Orca: your owner just handed you the workspace...]
+    //    and Turn 2 has [Orca: your other chats...] <<< chat:<uuid> "Home" ... >>> followed by real user prompt
+    const multiDir = path.join(tmpHome, 'brain', 'ningyo-handover-1', '.system_generated', 'logs')
+    fs.mkdirSync(multiDir, { recursive: true })
+    const multiFile = path.join(multiDir, 'transcript.jsonl')
+    fs.writeFileSync(
+      multiFile,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: nowIso,
+          content:
+            '<USER_REQUEST>\n' +
+            '[Orca: your owner just handed you the workspace ningyo (id:f060fe1a-7059-4524-be09-0486bce32e69::C:/Users/ASUS/orca/workspaces/测试111/ningyo, project 测试111). Orca already moved it under your home, so don\'t move it. Its path is C:/Users/ASUS/orca/workspaces/测试111/ningyo; use full paths under it when pointing at its files (relative paths resolve against your home folder). Its agents keep running and now work for you: Codex. `orca worktree ps --json` gives each one\'s handle.]\n\n' +
+            'Your owner gave no goal for it yet. Run no commands and don\'t contact its agents.\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'MODEL_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 1000,
+          output_tokens: 100,
+          created_at: nowIso
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'USER_INPUT',
+          created_at: nowIso,
+          content:
+            '<USER_REQUEST>\n' +
+            '[Orca: your other chats active in the last 48 h, newest first. `orca bot chats` lists them.]\n' +
+            '<<<\n' +
+            'chat:22d54fa1-09e1-416a-8c9f-aae2b415344a  "Home"  40m ago  last reply: "hello"\n' +
+            '>>>\n\n' +
+            '看一下gpt说的有没有道理\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'MODEL_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 2000,
+          output_tokens: 200,
+          created_at: nowIso
+        })
+      ].join('\n')
+    )
+    const parsedMulti = parseAntigravityFile(multiFile, Date.now())
+    assert.ok(parsedMulti)
+    assert.equal(parsedMulti.title, '看一下gpt说的有没有道理')
+    assert.ok(!parsedMulti.title.includes('[Orca:'))
+    assert.ok(!parsedMulti.title.includes('chat:'))
+
+    // 2. Pure Orca system-block-only 1-turn session (nothing after >>>) -> falls back cleanly, NEVER chat:<uuid> or [Orca: ...]
+    const sysOnlyDir = path.join(tmpHome, 'brain', 'orca-sysonly-1234', '.system_generated', 'logs')
+    fs.mkdirSync(sysOnlyDir, { recursive: true })
+    const sysOnlyFile = path.join(sysOnlyDir, 'transcript.jsonl')
+    fs.writeFileSync(
+      sysOnlyFile,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: nowIso,
+          content:
+            '<USER_REQUEST>\n' +
+            '[Orca: your other chats active in the last 48 h, newest first.]\n' +
+            '<<<\n' +
+            'chat:2dfaefa4-eaf1-4020-8392-257f8ea7399d  "Took over ningyo"  3h ago  last reply: "hi"\n' +
+            '>>>\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'MODEL_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 500,
+          output_tokens: 80,
+          created_at: nowIso
+        })
+      ].join('\n')
+    )
+    const parsedSysOnly = parseAntigravityFile(sysOnlyFile, Date.now())
+    assert.ok(parsedSysOnly)
+    assert.ok(!/chat:[0-9a-f-]{8}|\[Orca:/i.test(parsedSysOnly.title), `Unexpected leaked title: ${parsedSysOnly.title}`)
+    assert.equal(parsedSysOnly.title, 'Antigravity orca-sys')
+
+    // 3. Direct unit assertions: unclosed/truncated [Orca: ... and unclosed <<< after [Orca: ...] return null,
+    //    while legitimate bracketed titles remain intact
+    assert.equal(
+      extractCleanSessionTitle('[Orca: your owner just handed you the workspace ningyo (truncated without bracket'),
+      null
+    )
+    assert.equal(
+      extractCleanSessionTitle('[Orca: your other chats]\n<<<\nchat:22d54fa1-09e1-416a-8c9f-aae2b415344a "Home"'),
+      null
+    )
+    assert.equal(extractCleanSessionTitle('[ContextMenu] fix focus trap'), '[ContextMenu] fix focus trap')
+    assert.equal(extractCleanSessionTitle('[FileNotFoundError] 如何处理？'), '[FileNotFoundError] 如何处理？')
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 polish #3: Selected-day API estimate & daily model breakdown match History/CSV and honor tokens-only mode', () => {
+  const now = Date.now()
+  const today = new Date(now)
+  const dateKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  const prevDate = new Date(now - 86_400_000)
+  const prevDateKey = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}-${String(prevDate.getDate()).padStart(2, '0')}`
+
+  // 5 models on today (4 priced + 1 unpriced -> tests top-3 + Other + partial coverage) + 1 unpriced-only day yesterday
+  const sessToday: SessionMetrics = {
+    key: 'opencode:day-models-1',
+    source: 'opencode',
+    sessionId: 'day-models-1',
+    title: 'Multi-model day',
+    cwd: '/proj/day-models',
+    model: 'gemini-4-neon-high',
+    updatedAt: now,
+    running: false,
+    turnCount: 5,
+    totals: {
+      input: 2_000_000,
+      cached: 0,
+      cacheWrite: 0,
+      output: 500_000,
+      reasoning: 0,
+      totalTokens: 2_500_000,
+      cachePct: 0
+    },
+    latestTurn: null,
+    latestContext: null,
+    avgTps: 80,
+    avgTtftMs: 400,
+    turns: [],
+    usageBuckets: [
+      { date: dateKey, model: 'gemini-4-neon-high', input: 800_000, cached: 0, cacheWrite: 0, output: 200_000, reasoning: 0, totalTokens: 1_000_000, turns: 1, calls: 1 },
+      { date: dateKey, model: 'gpt-6.3-astra', input: 600_000, cached: 0, cacheWrite: 0, output: 150_000, reasoning: 0, totalTokens: 750_000, turns: 1, calls: 1 },
+      { date: dateKey, model: 'deepseek-flash', input: 300_000, cached: 0, cacheWrite: 0, output: 50_000, reasoning: 0, totalTokens: 350_000, turns: 1, calls: 1 },
+      { date: dateKey, model: 'claude-sonnet-4-5', input: 200_000, cached: 0, cacheWrite: 0, output: 50_000, reasoning: 0, totalTokens: 250_000, turns: 1, calls: 1 },
+      { date: dateKey, model: 'local/custom-llm', input: 100_000, cached: 0, cacheWrite: 0, output: 50_000, reasoning: 0, totalTokens: 150_000, turns: 1, calls: 1 },
+      { date: prevDateKey, model: 'local/custom-llm', input: 80_000, cached: 0, cacheWrite: 0, output: 20_000, reasoning: 0, totalTokens: 100_000, turns: 1, calls: 1 }
+    ]
+  }
+
+  const hist = buildUsageHistory([sessToday], '365d', now)
+  const dayToday = hist.heatmapDays.find((d) => d.date === dateKey)!
+  const dayPrev = hist.heatmapDays.find((d) => d.date === prevDateKey)!
+  const zeroDay = hist.heatmapDays.find((d) => d.totalTokens === 0)!
+
+  // Zero-token days omit modelBreakdown to keep 365-day payload lean
+  assert.equal(zeroDay.modelBreakdown, undefined)
+
+  // Today has 5 models sorted descending by totalTokens, matching day total & cost exactly
+  assert.ok(dayToday.modelBreakdown && dayToday.modelBreakdown.length === 5)
+  assert.deepEqual(
+    dayToday.modelBreakdown.map((m) => m.model),
+    ['gemini-4-neon-high', 'gpt-6.3-astra', 'deepseek-flash', 'claude-sonnet-4-5', 'local/custom-llm']
+  )
+  assert.equal(
+    dayToday.modelBreakdown.reduce((s, m) => s + m.totalTokens, 0),
+    dayToday.totalTokens
+  )
+  const breakdownCostSum = dayToday.modelBreakdown.reduce((s, m) => s + (m.estimatedCostUsd || 0), 0)
+  assert.ok(Math.abs(breakdownCostSum - (dayToday.estimatedCostUsd || 0)) < 1e-12)
+  assert.ok(Math.abs((dayToday.estimatedCostUsd || 0) - (hist.estimatedCostUsd || 0)) < 1e-12)
+  assert.equal(dayToday.pricingCoverage.coveragePct, Math.round((2_350_000 / 2_500_000) * 100))
+
+  // Unpriced-only day has null cost (never $0.00) and hasOfficialRate=false
+  assert.equal(dayPrev.estimatedCostUsd, null)
+  assert.equal(dayPrev.pricingCoverage.pricedTokens, 0)
+  assert.equal(dayPrev.modelBreakdown?.[0]?.hasOfficialRate, false)
+
+  // Verify heatmap day tip formatting & tokens-only hiding via panel/i18n.js
+  const i18nSrc = fs.readFileSync(path.join(REPO_DIR, 'panel', 'i18n.js'), 'utf8')
+  const ctx: any = { globalThis: {} }
+  vm.runInNewContext(i18nSrc, ctx)
+  const I18N = ctx.globalThis.TurnMetricsI18n
+  const fmtUsd = (u: number) => (u < 0.01 ? '<$0.01' : u < 10 ? `$${u.toFixed(2)}` : `$${u.toFixed(1)}`)
+
+  const tipApiZh = I18N.formatHeatmapDayTip(dayToday, '2.50M', 'zh', { showValue: true, fmtCost: fmtUsd })
+  const tipApiEn = I18N.formatHeatmapDayTip(dayToday, '2.50M', 'en', { showValue: true, fmtCost: fmtUsd })
+  const tipTokZh = I18N.formatHeatmapDayTip(dayToday, '2.50M', 'zh', { showValue: false, fmtCost: fmtUsd })
+  const tipTokEn = I18N.formatHeatmapDayTip(dayToday, '2.50M', 'en', { showValue: false, fmtCost: fmtUsd })
+  const tipUnpricedEn = I18N.formatHeatmapDayTip(dayPrev, '100.0k', 'en', { showValue: true, fmtCost: fmtUsd })
+  const tipUnpricedZh = I18N.formatHeatmapDayTip(dayPrev, '100.0k', 'zh', { showValue: true, fmtCost: fmtUsd })
+
+  assert.ok(tipApiZh.includes('~$') && tipApiZh.includes('94% 计价'))
+  assert.ok(tipApiEn.includes('~$') && tipApiEn.includes('94% priced'))
+  assert.ok(!/[\u4e00-\u9fff]/.test(tipApiEn), `EN heatmap tip must have 0 CJK: ${tipApiEn}`)
+  assert.ok(!tipTokZh.includes('$') && !tipTokZh.includes('计价'))
+  assert.ok(!tipTokEn.includes('$') && !tipTokEn.includes('priced'))
+  assert.ok(tipUnpricedEn.includes('No official rate') && !tipUnpricedEn.includes('$0.00'))
+  assert.ok(tipUnpricedZh.includes('无官方单价') && !tipUnpricedZh.includes('$0.00'))
 })

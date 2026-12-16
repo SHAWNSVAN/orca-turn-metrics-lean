@@ -36,6 +36,7 @@ import {
   resolveLanguage
 } from './i18n.ts'
 import { createPopoverController } from './popover.ts'
+import { computeSessionCostSummary } from './pricing.ts'
 import {
   extractFocusedSessionHint,
   matchesScopedSessionIdSet,
@@ -1172,6 +1173,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       config: cloneConfig(config),
       resolvedLanguage,
       pinnedKey,
+      activeCost: computeSessionCostSummary(lastState.active),
       cacheHealth,
       statusBarText,
       statusBarTone
@@ -1326,6 +1328,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           followMode,
           ...(focusedAgent ? { focusedAgent } : {}),
           active,
+          activeCost: computeSessionCostSummary(active),
           cacheHealth,
           sessions: displaySessions,
           ...(collapsedSectionsLoaded ? { collapsedSections: [...collapsedSections] } : {}),
@@ -1624,6 +1627,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               selectedKey: pinned.key,
               followMode: 'pinned',
               active: pinned,
+              activeCost: computeSessionCostSummary(pinned),
               cacheHealth,
               statusBarText,
               statusBarTone: computeTone(pinned, cacheHealth)
