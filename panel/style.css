@@ -2376,6 +2376,7 @@ body {
 
 .model-bar-fill {
   height: 100%;
+  min-width: 3px;
   border-radius: 999px;
   background: var(--seg-color, linear-gradient(90deg, var(--bar-start), var(--bar-end)));
   transition: width 340ms cubic-bezier(0.22, 1, 0.36, 1);

@@ -1362,6 +1362,10 @@ function updateHeatmapScrollFades() {
   shell.classList.toggle('can-scroll-right', maxScroll > 2 && left < maxScroll - 2)
 }
 
+function sharePctText(sharePct, totalTokens) {
+  return sharePct === 0 && totalTokens > 0 ? '<1' : String(sharePct)
+}
+
 function roundSharePercentages(values) {
   const total = values.reduce((acc, v) => acc + Math.max(0, v), 0)
   if (total <= 0) return values.map(() => 0)
@@ -1458,13 +1462,14 @@ function buildDayModelShareEntries(day, lang, showValue) {
   const pcts = roundSharePercentages(buckets.map((b) => b.totalTokens))
   return buckets.map((b, idx) => {
     const sharePct = pcts[idx]
+    const pctText = sharePctText(sharePct, b.totalTokens)
     return {
       key: b.key,
       name: b.name,
       totalTokens: b.totalTokens,
       sharePct,
       colorCls: b.colorCls,
-      tooltip: I18N.formatDayModelTooltip(b, fmtTokens(b.totalTokens), sharePct, lang, {
+      tooltip: I18N.formatDayModelTooltip(b, fmtTokens(b.totalTokens), pctText, lang, {
         showValue,
         fmtCost
       })
@@ -1868,6 +1873,17 @@ function renderHeatmap(days, opts = {}) {
 
 /* ========== Distribution Bar Incremental Patcher ========== */
 
+function shareTooltip(entry) {
+  const { name, totalTokens, sharePct } = entry
+  return entry.tooltip || `${name}: ${fmtTokens(totalTokens)} (${sharePctText(sharePct, totalTokens)}%)`
+}
+
+function scheduleShareWidth(fill, entry, isNew, immediate) {
+  // CSS keeps tiny positive shares visible without imposing a percentage floor.
+  setStylePropIfChanged(fill, 'display', entry.totalTokens > 0 ? '' : 'none')
+  scheduleBarWidth(fill, Math.min(100, entry.sharePct), isNew, immediate)
+}
+
 function patchDistContainer(container, entries, immediate = false) {
   if (!container) return
   if (!entries || !entries.length) {
@@ -1905,8 +1921,8 @@ function patchDistContainer(container, entries, immediate = false) {
     () => document.createElement('span'),
     (seg, e, _i, isNew) => {
       setClassIfChanged(seg, `dist-seg ${e.colorCls}`)
-      setTitleIfChanged(seg, e.tooltip || `${e.name}: ${fmtTokens(e.totalTokens)} (${e.sharePct}%)`)
-      scheduleBarWidth(seg, Math.max(2, e.sharePct), isNew, immediate)
+      setTitleIfChanged(seg, shareTooltip(e))
+      scheduleShareWidth(seg, e, isNew, immediate)
     }
   )
 
@@ -1928,8 +1944,8 @@ function patchDistContainer(container, entries, immediate = false) {
     },
     (item, e) => {
       setClassIfChanged(item._dot, `dist-dot ${e.colorCls}`)
-      setTextIfChanged(item._label, `${e.name} ${e.sharePct}%`)
-      setTitleIfChanged(item, e.tooltip || `${e.name}: ${fmtTokens(e.totalTokens)} (${e.sharePct}%)`)
+      setTextIfChanged(item._label, `${e.name} ${sharePctText(e.sharePct, e.totalTokens)}%`)
+      setTitleIfChanged(item, shareTooltip(e))
     }
   )
 }
@@ -2042,7 +2058,7 @@ function renderProjects(projects, opts = {}) {
       const r = card._refs
       const displayName = I18N.translateProjectName(p.projectKey, p.projectName, activeLang)
       setTextIfChanged(r.title, displayName)
-      setTextIfChanged(r.share, `${p.sharePct}%`)
+      setTextIfChanged(r.share, `${sharePctText(p.sharePct, p.totalTokens)}%`)
 
       if (r.pathEl) {
         if (p.projectPath) {
@@ -2055,7 +2071,7 @@ function renderProjects(projects, opts = {}) {
         }
       }
 
-      scheduleBarWidth(r.fill, Math.min(100, Math.max(2, p.sharePct)), isNew, opts.immediate)
+      scheduleShareWidth(r.fill, p, isNew, opts.immediate)
       syncSourcePills(r.pillsWrap, p.sources)
 
       const showValue = valueDisplayMode !== 'tokens-only'
@@ -2140,9 +2156,9 @@ function renderModels(models, agents, opts = {}) {
       const r = card._refs
       const displayModel = I18N.translateModelName(m.model, activeLang)
       setTextIfChanged(r.title, displayModel)
-      setTextIfChanged(r.share, `${m.sharePct}%`)
+      setTextIfChanged(r.share, `${sharePctText(m.sharePct, m.totalTokens)}%`)
       setClassIfChanged(r.fill, `model-bar-fill model-color-${modelColorSlot(m.model)}`)
-      scheduleBarWidth(r.fill, Math.min(100, Math.max(2, m.sharePct)), isNew, opts.immediate)
+      scheduleShareWidth(r.fill, m, isNew, opts.immediate)
       syncSourcePills(r.pillsWrap, m.sources)
 
       const showValue = valueDisplayMode !== 'tokens-only'
