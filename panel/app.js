@@ -1377,6 +1377,37 @@ function roundSharePercentages(values) {
   return floors
 }
 
+const MODEL_COLOR_COUNT = 14
+
+function modelColorSlot(model) {
+  // FNV-1a over the raw model ID keeps the color independent of rank and locale.
+  let hash = 2166136261
+  for (let i = 0; i < model.length; i++) {
+    hash = Math.imul(hash ^ model.charCodeAt(i), 16777619)
+  }
+  return (hash >>> 0) % MODEL_COLOR_COUNT
+}
+
+function dayModelColorSlots(top) {
+  // Reserve all primary colors before resolving ties in model-name order.
+  const slots = new Map()
+  const used = new Set()
+  const collisions = []
+  for (const name of top.map((m) => m.model).sort()) {
+    const slot = modelColorSlot(name)
+    if (used.has(slot)) collisions.push([name, slot])
+    else slots.set(name, slot)
+    used.add(slot)
+  }
+  for (const [name, slot] of collisions) {
+    let next = (slot + 1) % MODEL_COLOR_COUNT
+    while (used.has(next)) next = (next + 1) % MODEL_COLOR_COUNT
+    slots.set(name, next)
+    used.add(next)
+  }
+  return slots
+}
+
 function buildDayModelShareEntries(day, lang, showValue) {
   if (!day || !(day.totalTokens > 0) || !Array.isArray(day.modelBreakdown) || !day.modelBreakdown.length) {
     return []
@@ -1388,14 +1419,15 @@ function buildDayModelShareEntries(day, lang, showValue) {
   const top = positive.slice(0, maxDirect)
   const rest = positive.slice(maxDirect)
 
-  const buckets = top.map((m, i) => ({
+  const colors = dayModelColorSlots(top)
+  const buckets = top.map((m) => ({
     key: `day-model:${m.model}`,
     name: I18N.translateModelName(m.model, lang),
     totalTokens: m.totalTokens,
     estimatedCostUsd: m.estimatedCostUsd,
     hasOfficialRate: m.hasOfficialRate,
     isPartial: false,
-    colorCls: `proj-c${i % 6}`
+    colorCls: `model-color-${colors.get(m.model)}`
   }))
 
   if (rest.length > 0) {
@@ -1419,7 +1451,7 @@ function buildDayModelShareEntries(day, lang, showValue) {
       estimatedCostUsd: pricedCount > 0 ? restCost : null,
       hasOfficialRate: pricedCount > 0,
       isPartial: pricedCount > 0 && unpricedCount > 0,
-      colorCls: 'proj-other'
+      colorCls: 'model-color-other'
     })
   }
 
@@ -2109,6 +2141,7 @@ function renderModels(models, agents, opts = {}) {
       const displayModel = I18N.translateModelName(m.model, activeLang)
       setTextIfChanged(r.title, displayModel)
       setTextIfChanged(r.share, `${m.sharePct}%`)
+      setClassIfChanged(r.fill, `model-bar-fill model-color-${modelColorSlot(m.model)}`)
       scheduleBarWidth(r.fill, Math.min(100, Math.max(2, m.sharePct)), isNew, opts.immediate)
       syncSourcePills(r.pillsWrap, m.sources)
 

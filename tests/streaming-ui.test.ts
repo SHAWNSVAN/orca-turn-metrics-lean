@@ -473,6 +473,33 @@ test('worker settings.onDidChange honors stopped guard after deactivate() while 
   assert.equal(postCallsAfterDeactivate, 0)
 })
 
+test('daily model colors survive rank changes and resolve collisions for both segments and dots', () => {
+  const { ui, getEl } = loadPanelUI()
+  const colors = (...models: string[]): string[] => {
+    const modelBreakdown = models.map((model) => ({ model, totalTokens: 1 }))
+    ui.renderHeatmapDayModels({ totalTokens: models.length, modelBreakdown }, true)
+    const [bar, legend] = getEl('heatmapDayModels').children
+    return bar.children.map((seg: any, i: number) => {
+      const color = seg.className.split(' ')[1]
+      assert.equal(legend.children[i]._dot.className, `dist-dot ${color}`)
+      return color
+    })
+  }
+
+  const models = ['gpt-6.1-sol', 'gpt-6.3-astra', 'DeepSeek-V4.1-Flash', 'gemini-4-neon-high', 'claude-sonnet-4-5']
+  const solo = models.map((name) => colors(name)[0])
+  assert.equal(new Set(solo).size, models.length)
+  assert.deepEqual(colors(...models.slice(0, 4).reverse()), solo.slice(0, 4).reverse())
+  assert.deepEqual(colors(...models), [...solo.slice(0, 3), 'model-color-other'])
+
+  // model-1 and model-14 hash to the same slot. Preserve model-2's adjacent slot.
+  assert.equal(colors('model-1')[0], colors('model-14')[0])
+  const mixed = colors('model-1', 'model-14', 'model-2', 'model-3')
+  assert.equal(new Set(mixed).size, 4)
+  assert.equal(mixed[2], colors('model-2')[0])
+  assert.deepEqual(colors('model-3', 'model-2', 'model-14', 'model-1'), mixed.reverse())
+})
+
 test('patchDistContainer recovers #projectDist and #agentDist after non-empty -> empty -> non-empty range transitions', () => {
   const { ui, getEl } = loadPanelUI()
 

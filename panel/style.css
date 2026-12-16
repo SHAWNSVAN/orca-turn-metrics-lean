@@ -2377,7 +2377,7 @@ body {
 .model-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--bar-start), var(--bar-end));
+  background: var(--seg-color, linear-gradient(90deg, var(--bar-start), var(--bar-end)));
   transition: width 340ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -2395,6 +2395,23 @@ body {
   color: var(--text);
   font-weight: 600;
 }
+
+/* Model colors follow the panel's resolved color-scheme (light, dark). */
+.model-color-0  { --seg-color: light-dark(#007a51, #34d399); }
+.model-color-1  { --seg-color: light-dark(#557708, #a3e635); }
+.model-color-2  { --seg-color: light-dark(#b125a9, #e879f9); }
+.model-color-3  { --seg-color: light-dark(#7734ce, #be93ff); }
+.model-color-4  { --seg-color: light-dark(#bc4a06, #fb923c); }
+.model-color-5  { --seg-color: light-dark(#00758c, #22d3ee); }
+.model-color-6  { --seg-color: light-dark(#be185d, #f472b6); }
+.model-color-7  { --seg-color: light-dark(#4840c9, #9395ff); }
+.model-color-8  { --seg-color: light-dark(#008079, #5eead4); }
+.model-color-9  { --seg-color: light-dark(#036daa, #51baff); }
+.model-color-10 { --seg-color: light-dark(#986a00, #facc15); }
+.model-color-11 { --seg-color: light-dark(#2157ce, #6593ff); }
+.model-color-12 { --seg-color: light-dark(#cf3047, #ff7185); }
+.model-color-13 { --seg-color: light-dark(#a5402c, #f58d76); }
+.model-color-other { --seg-color: light-dark(#657286, #94a3b8); }
 
 .proj-dot-0 { --seg-color: var(--proj-0); }
 .proj-dot-1 { --seg-color: var(--proj-1); }
