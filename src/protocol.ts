@@ -410,6 +410,8 @@ export interface RootScanDiagnostic {
   nameCount?: number
   /** Whether the last name-DB read succeeded; null = never attempted. */
   nameDbReadable?: boolean | null
+  /** Why the last name-DB read failed (direct + snapshot attempts), when applicable. */
+  nameDbError?: string
 }
 
 export interface DiagnosticsInfo {

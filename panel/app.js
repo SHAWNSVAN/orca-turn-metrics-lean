@@ -63,7 +63,10 @@ function renderDiag(next) {
       const nameDb = r.nameDbReadable === false
         ? ` · 会话名库不可读${r.nameCount ? `（保留 ${r.nameCount} 个名字）` : ''}`
         : typeof r.nameCount === 'number' ? ` · 会话名库 ${r.nameCount} 个名字` : ''
-      parts.push(`诊断：额外根 ${r.root} · 会话 ${r.sessionCount} · 上次扫描 ${when}${r.readable === false ? ' · 路径不可读' : ''}${nameDb}`)
+      const nameDbErr = r.nameDbReadable === false && r.nameDbError
+        ? ` · 原因 ${String(r.nameDbError).slice(0, 120)}`
+        : ''
+      parts.push(`诊断：额外根 ${r.root} · 会话 ${r.sessionCount} · 上次扫描 ${when}${r.readable === false ? ' · 路径不可读' : ''}${nameDb}${nameDbErr}`)
     }
   }
   parts.push(`本机会话 ${d.localSessionCount ?? 0}`)

@@ -1294,7 +1294,8 @@ export default function activate(orca: OrcaWorkerApi): void {
               lastScanAt: stat?.lastScanAt ?? null,
               readable: stat?.readable ?? null,
               nameCount: nameStat?.nameCount ?? 0,
-              nameDbReadable: nameStat?.readable ?? null
+              nameDbReadable: nameStat?.readable ?? null,
+              ...(nameStat?.error ? { nameDbError: nameStat.error } : {})
             }
           }),
           localSessionCount: sessions.length - extraSessionCount,

@@ -108,5 +108,5 @@ v9 自查修复（真机装 v9 前先装这版）：
 
 - **WSL 改名跟得上**：Smart Chat Namer 在 WSL 里改的会话名写在 WSL 的 Orca 数据库（`~/.orca/agent-session-domain.db` 的 `conversationName`），插件在 PC 上只读本机那份库、里面没有 WSL 记录，面板就一直显示首条消息推导的旧名。现对每个 `extraHomeRoots` 根目录同路径只读其 `.orca/agent-session-domain.db`（UNC 形态 `\\wsl.localhost\<发行版>\home\<user>\.orca\agent-session-domain.db`），取 `conversationName`（含手动名 source）按 session id/别名合入现有标题优先级（手动名 > 自动名 > 宿主 API 标题 > 首条消息，不变）。
 - **只合名字**：额外根数据库的 workspace/活动 tab/打开标签数据一概不合，会话选择（防串台）逻辑零变化；id 撞车时本机名永远赢，额外根只填空，且不污染本机索引缓存。
-- **节拍与失败**：名库读取与额外根扫描同 15 秒节流（不每轮刷新 stat UNC 唤醒发行版），切工作区/改设置立即失效重读，所以手动改名最多约 15 秒跟上、切一下工作区更快；库缺失/不可读/被锁时保留该根上次读到的名字、静默不刷日志，面板诊断行显示「会话名库 N 个名字」或「会话名库不可读（保留 N 个名字）」。不 spawn orca CLI 轮询标题。
-- **真机待验**：SQLite 经 UNC 只读打开在 Windows 上的 WAL/锁行为（WSL 侧 Orca 正在写库时读到的是否最新、会不会偶发读失败——失败有保留上次名字兜底）；WSL 版 Orca 的 `.orca` 路径形态是否与诊断一致。
+- **节拍与失败**：名库读取与额外根扫描同 15 秒节流（不每轮刷新 stat UNC 唤醒发行版），切工作区/改设置立即失效重读，所以手动改名最多约 15 秒跟上、切一下工作区更快；库缺失/不可读/被锁时保留该根上次读到的名字、静默不刷日志，面板诊断行显示「会话名库 N 个名字」或「会话名库不可读（保留 N 个名字）· 原因 …」。不 spawn orca CLI 轮询标题。
+- **WAL over UNC 修复**：Windows 侧 `node:sqlite` 只读直开 UNC（`\\wsl.localhost\...`）上处于 WAL 模式的 SQLite 会失败（WAL/shm 锁与共享内存不支持），导致 WSL 名字库一直显示「不可读」。现直读失败时自动把 `.db`、`.db-wal`、`.db-shm` 复制到本机临时目录，再从临时副本读 `conversationName`（读完即删；本地路径直读成功不走副本），失败时把直读与副本的具体原因写进状态与面板诊断行。

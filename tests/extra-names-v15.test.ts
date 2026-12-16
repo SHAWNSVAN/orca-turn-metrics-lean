@@ -16,6 +16,7 @@ import {
   invalidateExtraRootNameCache,
   loadExtraRootSessionNames,
   loadOrcaDomainIndex,
+  readDomainSessionNames,
   mergeSessionNames
 } from '../src/orca-domain.ts'
 import type { SessionMetrics } from '../src/protocol.ts'
@@ -196,6 +197,61 @@ test('v15: roots change (settings edit) invalidates immediately', () => {
   }
 })
 
+test('v15: WAL DB snapshot fallback reads uncheckpointed rename and cleans temp', () => {
+  const wslHome = tmpRoot('tm-lean-v15-wal-')
+  const before = new Set(
+    fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('turn-metrics-name-db-'))
+  )
+  try {
+    const dbPath = extraNameDbPath(wslHome)
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+    const { DatabaseSync } = req('node:sqlite') as any
+    const db = new DatabaseSync(dbPath)
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+      CREATE TABLE agent_session_records
+        (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT)`)
+    db.prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)').run(
+      'wal-1',
+      '/home/shawn/.pi/agent/sessions/proj/2026-12-17_wal.jsonl',
+      JSON.stringify({
+        provider: 'pi',
+        location: { workspaceId: 'folder:ws-wal' },
+        conversationName: 'WAL 新名',
+        conversationNameSource: 'user',
+        updatedAt: 2000
+      })
+    )
+    // Writer stays open so the rename lives only in -wal (like WSL Orca).
+    assert.ok(fs.existsSync(dbPath + '-wal'))
+    const names = readDomainSessionNames(dbPath, { forceSnapshot: true })
+    assert.equal(names.get('wal-1')?.name, 'WAL 新名')
+    assert.equal(names.get('2026-12-17_wal')?.source, 'user')
+    db.close()
+    const leaked = fs
+      .readdirSync(os.tmpdir())
+      .filter((n) => n.startsWith('turn-metrics-name-db-') && !before.has(n))
+    assert.deepEqual(leaked, [])
+  } finally {
+    fs.rmSync(wslHome, { recursive: true, force: true })
+  }
+})
+
+test('v15: unreadable name DB keeps last good names and exposes failure reason', () => {
+  const wslHome = tmpRoot('tm-lean-v15-bad-')
+  try {
+    const dbPath = extraNameDbPath(wslHome)
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+    fs.writeFileSync(dbPath, 'not a sqlite database')
+    invalidateExtraRootNameCache()
+    const res = loadExtraRootSessionNames([wslHome], 6_000_000)
+    assert.equal(res.statuses[0].readable, false)
+    assert.ok(res.statuses[0].error && res.statuses[0].error.length > 0)
+    assert.match(res.statuses[0].error!, /direct: .*; snapshot: /)
+  } finally {
+    fs.rmSync(wslHome, { recursive: true, force: true })
+  }
+})
+
 test('v15: panel diagnostics line shows name DB status', async () => {
   const appJs = fs.readFileSync(new URL('../panel/app.js', import.meta.url), 'utf8')
   const fakeEl = (): any => ({
@@ -241,13 +297,15 @@ test('v15: panel diagnostics line shows name DB status', async () => {
       extraHomeRoots: ['\\\\wsl.localhost\\Ubuntu\\home\\shawn'],
       roots: [{
         root: '\\\\wsl.localhost\\Ubuntu\\home\\shawn', sessionCount: 0,
-        lastScanAt: Date.now(), readable: false, nameCount: 35, nameDbReadable: false
+        lastScanAt: Date.now(), readable: false, nameCount: 35, nameDbReadable: false,
+        nameDbError: 'file is not a database'
       }],
       localSessionCount: 2
     }
   })
   await new Promise((r) => setTimeout(r, 10))
   assert.match(els.diag.textContent, /会话名库不可读（保留 35 个名字）/)
+  assert.match(els.diag.textContent, /原因 file is not a database/)
 })
 
 test('v15: manifest/package version bumped to 0.15.0 in sync', () => {

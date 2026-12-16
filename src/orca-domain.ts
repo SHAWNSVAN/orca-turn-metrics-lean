@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import os from 'node:os'
 import path from 'node:path'
 import { defaultHomeDir, orcaAppDataRoots, statSafe } from './adapters/common.ts'
 
@@ -707,6 +708,8 @@ export interface ExtraNameDbStatus {
   lastReadAt: number | null
   /** Whether the last attempt read the DB; null = never attempted. */
   readable: boolean | null
+  /** Failure reason from the last attempt (direct + snapshot), when unreadable. */
+  error?: string
 }
 
 export function extraNameDbPath(root: string): string {
@@ -715,11 +718,40 @@ export function extraNameDbPath(root: string): string {
   return impl.join(root, '.orca', 'agent-session-domain.db')
 }
 
-/** Read conversation names from one domain DB. Throws on any failure; caller isolates per root. */
-function readDomainSessionNames(dbPath: string): Map<string, HostSessionName> {
+function errorReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 200) || 'unknown error'
+}
+
+/**
+ * SQLite WAL databases cannot reliably be opened read-only directly over a
+ * Windows UNC path (WSL): shared-memory/WAL access fails and node:sqlite
+ * throws. Copy the DB + WAL/SHM to a local temp dir, open that copy
+ * read-write (so SQLite can rebuild the wal-index if needed), then delete it.
+ */
+function readDomainSessionNamesFromSnapshot(dbPath: string): Map<string, HostSessionName> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'turn-metrics-name-db-'))
+  const copyPath = path.join(dir, path.basename(dbPath))
+  try {
+    fs.copyFileSync(dbPath, copyPath)
+    for (const suffix of ['-wal', '-shm']) {
+      const src = dbPath + suffix
+      if (fs.existsSync(src)) fs.copyFileSync(src, copyPath + suffix)
+    }
+    return readDomainSessionNamesAt(copyPath, false)
+  } finally {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+    } catch {
+      /* best-effort temp cleanup */
+    }
+  }
+}
+
+function readDomainSessionNamesAt(dbPath: string, readOnly: boolean): Map<string, HostSessionName> {
   const names = new Map<string, HostSessionName>()
   const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
-  const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+  const db = new DatabaseSync(dbPath, readOnly ? { open: true, readOnly: true } : { open: true })
   try {
     const rows = db
       .prepare(
@@ -746,6 +778,25 @@ function readDomainSessionNames(dbPath: string): Map<string, HostSessionName> {
     db.close()
   }
   return names
+}
+
+/** Read conversation names from one domain DB, falling back to a local snapshot. Throws on any failure; caller isolates per root. */
+export function readDomainSessionNames(
+  dbPath: string,
+  opts: { forceSnapshot?: boolean } = {}
+): Map<string, HostSessionName> {
+  if (opts.forceSnapshot) return readDomainSessionNamesFromSnapshot(dbPath)
+  try {
+    return readDomainSessionNamesAt(dbPath, true)
+  } catch (directErr) {
+    try {
+      return readDomainSessionNamesFromSnapshot(dbPath)
+    } catch (snapshotErr) {
+      throw new Error(
+        `direct: ${errorReason(directErr)}; snapshot: ${errorReason(snapshotErr)}`
+      )
+    }
+  }
 }
 
 interface ExtraNameRootCache {
@@ -783,20 +834,23 @@ export function loadExtraRootSessionNames(
     const prev = prevByRoot?.get(root)
     let rootNames: Map<string, HostSessionName>
     let readable: boolean
+    let error: string | undefined
     try {
       rootNames = readDomainSessionNames(extraNameDbPath(root))
       readable = true
-    } catch {
+    } catch (err) {
       // Missing/unreadable/locked (incl. WAL-over-UNC surprises): keep the
       // last good names for this root, never break local titles/refresh.
       rootNames = prev?.names ?? new Map()
       readable = false
+      error = errorReason(err)
     }
     const status: ExtraNameDbStatus = {
       root,
       nameCount: rootNames.size,
       lastReadAt: nowMs,
-      readable
+      readable,
+      ...(error ? { error } : {})
     }
     byRoot.set(root, { names: rootNames, status })
     statuses.push(status)
