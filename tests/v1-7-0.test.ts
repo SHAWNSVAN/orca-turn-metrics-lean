@@ -956,7 +956,20 @@ test('worker setStatusBarPreset RPC and settings.onDidChange persist preset and 
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const settingsListeners: Array<() => void> = []
@@ -1716,7 +1729,20 @@ test('P2 #9 & Nit #11 regression: worker reverts on settings.set error, panel gu
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   let failSettingsWrite = false
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
@@ -2154,7 +2180,20 @@ test('Round-2 P2 #4: worker serializes concurrent settings writes in arrival ord
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const writeLog: Array<{ key: string; value: unknown }> = []
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
@@ -2852,7 +2891,20 @@ test('Item #5 (P2): stale in-flight syncSettings() resolving after newer setStat
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const settingsListeners: Array<() => void> = []
@@ -2930,7 +2982,20 @@ test('Item #6 (P2): concurrent partial setCacheExpiryConfig patches evaluate aga
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const writeLog: Array<[string, unknown]> = []
@@ -3001,7 +3066,20 @@ test('Item #7 (P2): multi-key write 2nd-key failure rolls back cleanly when roll
       enableOpenCode: false,
       enableGemini: false,
       enablePi: false,
-      enableHermes: false
+      enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
     }
     const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
     const mockOrca: any = {
@@ -3062,7 +3140,20 @@ test('Item #7 (P2): multi-key write 2nd-key failure rolls back cleanly when roll
       enableOpenCode: false,
       enableGemini: false,
       enablePi: false,
-      enableHermes: false
+      enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
     }
     const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
     let presetSetCount = 0
@@ -3129,7 +3220,20 @@ test('Item #8 (P2): deactivate() while writes are queued stops follow-up setting
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const writeLog: Array<[string, unknown]> = []

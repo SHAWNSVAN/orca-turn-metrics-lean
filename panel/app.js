@@ -16,7 +16,20 @@ const SOURCE_LABELS = {
   opencode: { name: 'OpenCode', cls: 'src-opencode', segCls: 'src-seg-opencode' },
   gemini: { name: 'Gemini CLI', cls: 'src-gemini', segCls: 'src-seg-gemini' },
   pi: { name: 'pi', cls: 'src-pi', segCls: 'src-seg-pi' },
-  hermes: { name: 'Hermes', cls: 'src-hermes', segCls: 'src-seg-hermes' }
+  hermes: { name: 'Hermes', cls: 'src-hermes', segCls: 'src-seg-hermes' },
+  dsh: { name: 'DeepSeek Harness', cls: 'src-dsh', segCls: 'src-seg-dsh' },
+  zcode: { name: 'ZCode', cls: 'src-zcode', segCls: 'src-seg-zcode' },
+  copilot: { name: 'GitHub Copilot', cls: 'src-copilot', segCls: 'src-seg-copilot' },
+  omp: { name: 'OMP', cls: 'src-omp', segCls: 'src-seg-omp' },
+  'prime-agent': { name: 'Prime Agent', cls: 'src-prime-agent', segCls: 'src-seg-prime-agent' },
+  openclaw: { name: 'OpenClaw', cls: 'src-openclaw', segCls: 'src-seg-openclaw' },
+  qoder: { name: 'Qoder CLI', cls: 'src-qoder', segCls: 'src-seg-qoder' },
+  kimi: { name: 'Kimi', cls: 'src-kimi', segCls: 'src-seg-kimi' },
+  muse: { name: 'Muse', cls: 'src-muse', segCls: 'src-seg-muse' },
+  devin: { name: 'Devin', cls: 'src-devin', segCls: 'src-seg-devin' },
+  jcode: { name: 'Jcode', cls: 'src-jcode', segCls: 'src-seg-jcode' },
+  droid: { name: 'Droid', cls: 'src-droid', segCls: 'src-seg-droid' },
+  'qwen-code': { name: 'Qwen Code', cls: 'src-qwen-code', segCls: 'src-seg-qwen-code' }
 }
 
 const THEME_ORDER = ['auto', 'light', 'dark']
@@ -244,6 +257,12 @@ function fmtCost(usd) {
   if (usd < 0.01) return '<$0.01'
   if (usd < 10) return `$${usd.toFixed(2)}`
   return `$${usd.toFixed(1)}`
+}
+
+function fmtLiveEstCost(usd) {
+  if (usd == null || !Number.isFinite(usd) || usd <= 0) return '—'
+  if (usd < 0.01) return '<$0.01'
+  return `~${fmtCost(usd)}`
 }
 
 function fmtTtft(ms) {
@@ -935,6 +954,9 @@ function applyStaticTranslations() {
   if (sAvgEl) {
     setTitleIfChanged(sAvgEl, lastState?.active ? `${d.ttftTooltip}\n${d.tpsTooltip}` : '')
   }
+  if (lastState) {
+    renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+  }
 
   const noticeEl = el('settingsNotice')
   if (noticeEl && settingsNoticeVisible) {
@@ -1021,12 +1043,10 @@ function applyStaticTranslations() {
   const tipEl = el('heatmapTip')
   if (tipEl) {
     if (selectedHeatmapDay) {
-      setTextIfChanged(
-        tipEl,
-        I18N.formatHeatmapDayTip(selectedHeatmapDay, fmtTokens(selectedHeatmapDay.totalTokens), activeLang)
-      )
+      showHeatmapTip(selectedHeatmapDay, selectedHeatmapCell, { immediate: true })
     } else {
       setTextIfChanged(tipEl, d.heatmapTipDefault)
+      renderHeatmapDayModels(null, true)
     }
   }
 
@@ -1342,7 +1362,136 @@ function updateHeatmapScrollFades() {
   shell.classList.toggle('can-scroll-right', maxScroll > 2 && left < maxScroll - 2)
 }
 
-function showHeatmapTip(day, cellEl) {
+function sharePctText(sharePct, totalTokens) {
+  return sharePct === 0 && totalTokens > 0 ? '<1' : String(sharePct)
+}
+
+function roundSharePercentages(values) {
+  const total = values.reduce((acc, v) => acc + Math.max(0, v), 0)
+  if (total <= 0) return values.map(() => 0)
+  const exact = values.map((v) => (Math.max(0, v) / total) * 100)
+  const floors = exact.map((v) => Math.floor(v))
+  let rem = 100 - floors.reduce((a, b) => a + b, 0)
+  const order = exact
+    .map((v, i) => ({ i, frac: v - floors[i] }))
+    .sort((a, b) => b.frac - a.frac || a.i - b.i)
+  for (let k = 0; k < rem && k < order.length; k++) {
+    floors[order[k].i] += 1
+  }
+  return floors
+}
+
+const MODEL_COLOR_COUNT = 14
+
+function modelColorSlot(model) {
+  // FNV-1a over the raw model ID keeps the color independent of rank and locale.
+  let hash = 2166136261
+  for (let i = 0; i < model.length; i++) {
+    hash = Math.imul(hash ^ model.charCodeAt(i), 16777619)
+  }
+  return (hash >>> 0) % MODEL_COLOR_COUNT
+}
+
+function dayModelColorSlots(top) {
+  // Reserve all primary colors before resolving ties in model-name order.
+  const slots = new Map()
+  const used = new Set()
+  const collisions = []
+  for (const name of top.map((m) => m.model).sort()) {
+    const slot = modelColorSlot(name)
+    if (used.has(slot)) collisions.push([name, slot])
+    else slots.set(name, slot)
+    used.add(slot)
+  }
+  for (const [name, slot] of collisions) {
+    let next = (slot + 1) % MODEL_COLOR_COUNT
+    while (used.has(next)) next = (next + 1) % MODEL_COLOR_COUNT
+    slots.set(name, next)
+    used.add(next)
+  }
+  return slots
+}
+
+function buildDayModelShareEntries(day, lang, showValue) {
+  if (!day || !(day.totalTokens > 0) || !Array.isArray(day.modelBreakdown) || !day.modelBreakdown.length) {
+    return []
+  }
+  const positive = day.modelBreakdown.filter((m) => m && m.totalTokens > 0)
+  if (!positive.length) return []
+
+  const maxDirect = positive.length <= 4 ? positive.length : 3
+  const top = positive.slice(0, maxDirect)
+  const rest = positive.slice(maxDirect)
+
+  const colors = dayModelColorSlots(top)
+  const buckets = top.map((m) => ({
+    key: `day-model:${m.model}`,
+    name: I18N.translateModelName(m.model, lang),
+    totalTokens: m.totalTokens,
+    estimatedCostUsd: m.estimatedCostUsd,
+    hasOfficialRate: m.hasOfficialRate,
+    isPartial: false,
+    colorCls: `model-color-${colors.get(m.model)}`
+  }))
+
+  if (rest.length > 0) {
+    let restTokens = 0
+    let restCost = 0
+    let pricedCount = 0
+    let unpricedCount = 0
+    for (const r of rest) {
+      restTokens += r.totalTokens
+      if (r.hasOfficialRate && r.estimatedCostUsd != null) {
+        restCost += r.estimatedCostUsd
+        pricedCount++
+      } else {
+        unpricedCount++
+      }
+    }
+    buckets.push({
+      key: 'day-model:__other__',
+      name: I18N.formatOtherLabelShort(lang),
+      totalTokens: restTokens,
+      estimatedCostUsd: pricedCount > 0 ? restCost : null,
+      hasOfficialRate: pricedCount > 0,
+      isPartial: pricedCount > 0 && unpricedCount > 0,
+      colorCls: 'model-color-other'
+    })
+  }
+
+  const pcts = roundSharePercentages(buckets.map((b) => b.totalTokens))
+  return buckets.map((b, idx) => {
+    const sharePct = pcts[idx]
+    const pctText = sharePctText(sharePct, b.totalTokens)
+    return {
+      key: b.key,
+      name: b.name,
+      totalTokens: b.totalTokens,
+      sharePct,
+      colorCls: b.colorCls,
+      tooltip: I18N.formatDayModelTooltip(b, fmtTokens(b.totalTokens), pctText, lang, {
+        showValue,
+        fmtCost
+      })
+    }
+  })
+}
+
+function renderHeatmapDayModels(day, immediate = false) {
+  const container = el('heatmapDayModels')
+  if (!container) return
+  const showValue = valueDisplayMode !== 'tokens-only'
+  const entries = buildDayModelShareEntries(day, activeLang, showValue)
+  if (!entries.length) {
+    setStylePropIfChanged(container, 'display', 'none')
+    patchDistContainer(container, [], true)
+    return
+  }
+  setStylePropIfChanged(container, 'display', 'flex')
+  patchDistContainer(container, entries, immediate)
+}
+
+function showHeatmapTip(day, cellEl, opts = {}) {
   const tipEl = el('heatmapTip')
   if (selectedHeatmapCell && selectedHeatmapCell !== cellEl) {
     selectedHeatmapCell.classList.remove('sel')
@@ -1350,16 +1499,21 @@ function showHeatmapTip(day, cellEl) {
   selectedHeatmapCell = cellEl || null
   selectedHeatmapDay = day || null
   if (cellEl) cellEl.classList.add('sel')
+  const showValue = valueDisplayMode !== 'tokens-only'
   if (tipEl) {
     if (day) {
       setTextIfChanged(
         tipEl,
-        I18N.formatHeatmapDayTip(day, fmtTokens(day.totalTokens), activeLang)
+        I18N.formatHeatmapDayTip(day, fmtTokens(day.totalTokens), activeLang, {
+          showValue,
+          fmtCost
+        })
       )
     } else {
       setTextIfChanged(tipEl, I18N.dict(activeLang).heatmapTipDefault)
     }
   }
+  renderHeatmapDayModels(day, Boolean(opts.immediate))
 }
 
 function normalizeWheelDelta(delta, deltaMode, pageSize) {
@@ -1569,9 +1723,13 @@ function renderHeatmap(days, opts = {}) {
     if (grid) grid.innerHTML = ''
     if (monthsEl) monthsEl.innerHTML = ''
     if (tipEl) setTextIfChanged(tipEl, d.heatmapTipDefault)
+    renderHeatmapDayModels(null, true)
     updateHeatmapScrollFades()
     return
   }
+
+  const showValue = valueDisplayMode !== 'tokens-only'
+  const dayTipOpts = { showValue, fmtCost }
 
   const [y0, m0, d0] = days[0].date.split('-').map(Number)
   const firstDow = new Date(y0, m0 - 1, d0).getDay()
@@ -1592,6 +1750,8 @@ function renderHeatmap(days, opts = {}) {
 
     let matchedDay = null
     let matchedCell = null
+    let latestActiveDay = null
+    let latestActiveCell = null
     for (const day of days) {
       const cell = heatmapCellMap.get(day.date)
       if (!cell) continue
@@ -1600,9 +1760,13 @@ function renderHeatmap(days, opts = {}) {
       setClassIfChanged(cell, nextCls)
       setTitleIfChanged(
         cell,
-        I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang)
+        I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
       )
       cell._dayData = day
+      if (day.totalTokens > 0) {
+        latestActiveDay = day
+        latestActiveCell = cell
+      }
       if (isSel) {
         matchedDay = day
         matchedCell = cell
@@ -1610,9 +1774,11 @@ function renderHeatmap(days, opts = {}) {
     }
 
     if (matchedDay && matchedCell) {
-      showHeatmapTip(matchedDay, matchedCell)
-    } else if (!selectedHeatmapDay && tipEl) {
-      setTextIfChanged(tipEl, d.heatmapTipDefault)
+      showHeatmapTip(matchedDay, matchedCell, { immediate: true })
+    } else if (latestActiveDay && latestActiveCell) {
+      showHeatmapTip(latestActiveDay, latestActiveCell, { immediate: true })
+    } else {
+      showHeatmapTip(null, null, { immediate: true })
     }
     updateHeatmapScrollFades()
     return
@@ -1653,6 +1819,7 @@ function renderHeatmap(days, opts = {}) {
 
   const doReveal = Boolean(opts.animateReveal && !reducedMotion)
   let matchedPrev = null
+  let latestActive = null
 
   for (let i = 0; i < days.length; i++) {
     const day = days[i]
@@ -1665,8 +1832,11 @@ function renderHeatmap(days, opts = {}) {
     }
     if (cell.dataset) cell.dataset.date = day.date
     cell._dayData = day
-    cell.title = I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang)
+    cell.title = I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
     heatmapCellMap.set(day.date, cell)
+    if (day.totalTokens > 0) {
+      latestActive = { day, cell }
+    }
     if (prevSelectedDate && day.date === prevSelectedDate) {
       matchedPrev = { day, cell }
     }
@@ -1685,9 +1855,11 @@ function renderHeatmap(days, opts = {}) {
   }
 
   if (matchedPrev) {
-    showHeatmapTip(matchedPrev.day, matchedPrev.cell)
+    showHeatmapTip(matchedPrev.day, matchedPrev.cell, { immediate: true })
+  } else if (latestActive) {
+    showHeatmapTip(latestActive.day, latestActive.cell, { immediate: true })
   } else {
-    showHeatmapTip(null, null)
+    showHeatmapTip(null, null, { immediate: true })
   }
 
   requestAnimationFrame(() => {
@@ -1700,6 +1872,17 @@ function renderHeatmap(days, opts = {}) {
 }
 
 /* ========== Distribution Bar Incremental Patcher ========== */
+
+function shareTooltip(entry) {
+  const { name, totalTokens, sharePct } = entry
+  return entry.tooltip || `${name}: ${fmtTokens(totalTokens)} (${sharePctText(sharePct, totalTokens)}%)`
+}
+
+function scheduleShareWidth(fill, entry, isNew, immediate) {
+  // CSS keeps tiny positive shares visible without imposing a percentage floor.
+  setStylePropIfChanged(fill, 'display', entry.totalTokens > 0 ? '' : 'none')
+  scheduleBarWidth(fill, Math.min(100, entry.sharePct), isNew, immediate)
+}
 
 function patchDistContainer(container, entries, immediate = false) {
   if (!container) return
@@ -1738,8 +1921,8 @@ function patchDistContainer(container, entries, immediate = false) {
     () => document.createElement('span'),
     (seg, e, _i, isNew) => {
       setClassIfChanged(seg, `dist-seg ${e.colorCls}`)
-      setTitleIfChanged(seg, `${e.name}: ${fmtTokens(e.totalTokens)} (${e.sharePct}%)`)
-      scheduleBarWidth(seg, Math.max(2, e.sharePct), isNew, immediate)
+      setTitleIfChanged(seg, shareTooltip(e))
+      scheduleShareWidth(seg, e, isNew, immediate)
     }
   )
 
@@ -1761,7 +1944,8 @@ function patchDistContainer(container, entries, immediate = false) {
     },
     (item, e) => {
       setClassIfChanged(item._dot, `dist-dot ${e.colorCls}`)
-      setTextIfChanged(item._label, `${e.name} ${e.sharePct}%`)
+      setTextIfChanged(item._label, `${e.name} ${sharePctText(e.sharePct, e.totalTokens)}%`)
+      setTitleIfChanged(item, shareTooltip(e))
     }
   )
 }
@@ -1874,7 +2058,7 @@ function renderProjects(projects, opts = {}) {
       const r = card._refs
       const displayName = I18N.translateProjectName(p.projectKey, p.projectName, activeLang)
       setTextIfChanged(r.title, displayName)
-      setTextIfChanged(r.share, `${p.sharePct}%`)
+      setTextIfChanged(r.share, `${sharePctText(p.sharePct, p.totalTokens)}%`)
 
       if (r.pathEl) {
         if (p.projectPath) {
@@ -1887,7 +2071,7 @@ function renderProjects(projects, opts = {}) {
         }
       }
 
-      scheduleBarWidth(r.fill, Math.min(100, Math.max(2, p.sharePct)), isNew, opts.immediate)
+      scheduleShareWidth(r.fill, p, isNew, opts.immediate)
       syncSourcePills(r.pillsWrap, p.sources)
 
       const showValue = valueDisplayMode !== 'tokens-only'
@@ -1972,8 +2156,9 @@ function renderModels(models, agents, opts = {}) {
       const r = card._refs
       const displayModel = I18N.translateModelName(m.model, activeLang)
       setTextIfChanged(r.title, displayModel)
-      setTextIfChanged(r.share, `${m.sharePct}%`)
-      scheduleBarWidth(r.fill, Math.min(100, Math.max(2, m.sharePct)), isNew, opts.immediate)
+      setTextIfChanged(r.share, `${sharePctText(m.sharePct, m.totalTokens)}%`)
+      setClassIfChanged(r.fill, `model-bar-fill model-color-${modelColorSlot(m.model)}`)
+      scheduleShareWidth(r.fill, m, isNew, opts.immediate)
       syncSourcePills(r.pillsWrap, m.sources)
 
       const showValue = valueDisplayMode !== 'tokens-only'
@@ -2277,6 +2462,9 @@ function applyValueDisplayModeUi() {
   }
   if (cacheHealthBase) {
     renderCacheHealth(cacheHealthBase)
+  }
+  if (lastState) {
+    renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
   }
 }
 
@@ -3327,6 +3515,101 @@ function renderTurns(session, d) {
   )
 }
 
+function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
+  const strip = el('liveCostStrip')
+  if (!strip) return
+  const valEl = el('sCost')
+  const savedEl = el('sCostSaved')
+  const noteEl = el('sCostNote')
+  const lang = activeLang
+  const d = I18N.dict(lang)
+  const immediate = Boolean(opts.immediate)
+  const showValue = valueDisplayMode !== 'tokens-only'
+
+  if (!showValue || !activeSession || !activeCost || !(activeCost.totalTokens > 0)) {
+    setStylePropIfChanged(strip, 'display', 'none')
+    setTitleIfChanged(strip, '')
+    if (valEl) {
+      valEl.classList.remove('is-unpriced')
+      tweener.setNumber('sCost', valEl, null, (v) => fmtLiveEstCost(v), {
+        immediate: true,
+        fallback: '—'
+      })
+    }
+    if (savedEl) {
+      setStylePropIfChanged(savedEl, 'display', 'none')
+      setTextIfChanged(savedEl, '')
+    }
+    if (noteEl) {
+      setStylePropIfChanged(noteEl, 'display', 'none')
+      noteEl.classList.remove('is-partial')
+      setTextIfChanged(noteEl, '')
+    }
+    return
+  }
+
+  setStylePropIfChanged(strip, 'display', 'flex')
+  const cov = activeCost.pricingCoverage
+  const isUnpriced = activeCost.pricedTokens <= 0 || activeCost.estimatedCostUsd == null
+
+  if (isUnpriced) {
+    if (valEl) {
+      valEl.classList.add('is-unpriced')
+      tweener.setNumber('sCost', valEl, null, (v) => fmtLiveEstCost(v), {
+        immediate: true,
+        fallback: '—'
+      })
+    }
+    if (savedEl) {
+      setStylePropIfChanged(savedEl, 'display', 'none')
+      setTextIfChanged(savedEl, '')
+    }
+    if (noteEl) {
+      setStylePropIfChanged(noteEl, 'display', 'inline-flex')
+      noteEl.classList.remove('is-partial')
+      setTextIfChanged(noteEl, d.noPublicRates)
+    }
+    setTitleIfChanged(strip, d.noPublicRatesTitle)
+    return
+  }
+
+  if (valEl) {
+    valEl.classList.remove('is-unpriced')
+    tweener.setNumber(
+      'sCost',
+      valEl,
+      activeCost.estimatedCostUsd > 0 ? activeCost.estimatedCostUsd : 0.0001,
+      (v) => fmtLiveEstCost(v),
+      { duration: 260, immediate, fallback: '—' }
+    )
+  }
+
+  const savedStr = activeCost.savedUsd > 0 ? fmtCost(activeCost.savedUsd) : ''
+  if (savedEl) {
+    if (savedStr && savedStr !== '-') {
+      setStylePropIfChanged(savedEl, 'display', 'inline-flex')
+      setTextIfChanged(savedEl, I18N.formatLiveCostSaved(savedStr, lang))
+    } else {
+      setStylePropIfChanged(savedEl, 'display', 'none')
+      setTextIfChanged(savedEl, '')
+    }
+  }
+
+  if (noteEl) {
+    if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
+      setStylePropIfChanged(noteEl, 'display', 'inline-flex')
+      noteEl.classList.add('is-partial')
+      setTextIfChanged(noteEl, I18N.formatLiveCostCoverageShort(cov.coveragePct, lang))
+    } else {
+      setStylePropIfChanged(noteEl, 'display', 'none')
+      noteEl.classList.remove('is-partial')
+      setTextIfChanged(noteEl, '')
+    }
+  }
+
+  setTitleIfChanged(strip, I18N.formatLiveCostTooltip(activeCost, fmtTokens, fmtCost, lang))
+}
+
 function createSessionRowEl() {
   const btn = document.createElement('button')
   btn.className = 'sess-row'
@@ -3687,10 +3970,11 @@ function render(state, opts = {}) {
 
   const modeEl = el('modeBadge')
   const modeText = d.followMode[state.followMode] || ''
+  const isUnsupportedAgent = !s && state.followMode === 'unsupported-agent'
   const isEmptyChat =
     !s && (state.followMode === 'empty-chat' || state.followMode === 'workspace-empty')
   setTextIfChanged(modeEl, modeText)
-  if (modeEl) modeEl.classList.toggle('neutral', isEmptyChat)
+  if (modeEl) modeEl.classList.toggle('neutral', isEmptyChat || isUnsupportedAgent)
   setStylePropIfChanged(modeEl, 'display', !IS_POPOVER && modeText ? 'inline-block' : 'none')
   setStylePropIfChanged(el('followBtn'), 'display', state.pinnedKey ? 'inline-block' : 'none')
   el('prefixChk').checked = Boolean(state.config?.showAgentPrefix)
@@ -3846,6 +4130,7 @@ function render(state, opts = {}) {
       `${fmtTtft(s.avgTtftMs).replace('TTFT ', '')} · ${fmtTps(s.avgTps)}`
     )
     setTitleIfChanged(el('sAvg'), `${d.ttftTooltip}\n${d.tpsTooltip}`)
+    renderLiveCostStrip(s, state.activeCost, { immediate })
     setTextIfChanged(
       el('turnSummary'),
       I18N.formatTurnSummary(s.turns.length, s.turnCount, lang)
@@ -3853,12 +4138,27 @@ function render(state, opts = {}) {
 
     renderTurns(s, d)
   } else {
-    if (isEmptyChat) {
-      const wsName = state.focusedWorkspace?.name || ''
-      const wsBranch = state.focusedWorkspace?.branch || ''
-      const wsSub = wsName ? (wsBranch ? `${wsName} (${wsBranch})` : wsName) : ''
-      setTextIfChanged(pill, d.newChatPill)
+    const wsName = state.focusedWorkspace?.name || ''
+    const wsBranch = state.focusedWorkspace?.branch || ''
+    const wsSub = wsName ? (wsBranch ? `${wsName} (${wsBranch})` : wsName) : ''
+    if (isUnsupportedAgent) {
+      const agentName = state.focusedAgent?.name || d.unsupportedAgentFallback
+      setTextIfChanged(pill, agentName)
       setClassIfChanged(pill, 'agent-pill src-default')
+      setTextIfChanged(el('modelName'), '')
+      setTextIfChanged(el('updatedAt'), '')
+      setTextIfChanged(el('sessionTitle'), I18N.formatUnsupportedAgentTitle(agentName, lang))
+      setTextIfChanged(el('sessionCwd'), wsSub)
+    } else if (isEmptyChat) {
+      const focusedSource = state.focusedAgent?.source
+      if (focusedSource && SOURCE_LABELS[focusedSource]) {
+        const meta = getSourceMeta(focusedSource)
+        setTextIfChanged(pill, meta.name)
+        setClassIfChanged(pill, `agent-pill ${meta.cls}`)
+      } else {
+        setTextIfChanged(pill, d.newChatPill)
+        setClassIfChanged(pill, 'agent-pill src-default')
+      }
       setTextIfChanged(el('modelName'), '')
       setTextIfChanged(el('updatedAt'), '')
       setTextIfChanged(el('sessionTitle'), d.newChatEmptyTitle)
@@ -3883,6 +4183,7 @@ function render(state, opts = {}) {
     }
     setTextIfChanged(el('sAvg'), '--')
     setTitleIfChanged(el('sAvg'), '')
+    renderLiveCostStrip(null, null, { immediate: true })
     setTextIfChanged(el('turnSummary'), '')
     renderContextWindowRow(null, lang)
     renderTurns(null, d)
@@ -4056,6 +4357,10 @@ window.TurnMetricsUI = {
   stopCacheHealthTimer,
   render,
   renderHistory,
+  renderLiveCostStrip,
+  buildDayModelShareEntries,
+  renderHeatmapDayModels,
+  showHeatmapTip,
   setMainTab,
   setHistorySub,
   applyPanelTheme,

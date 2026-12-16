@@ -216,6 +216,7 @@
               <span class="muted" data-i18n="heatmapMore">More</span>
             </div>
             <div class="heatmap-tip muted" id="heatmapTip">Hover or click any day for details</div>
+            <div class="heatmap-day-models" id="heatmapDayModels" style="display:none"></div>
             <div class="heatmap-foot muted" id="heatmapSummary">0 tokens used in the last 365 days, active 0 days.</div>
           </div>
         </div>
@@ -370,6 +371,16 @@
           <div class="stat">
             <span class="k" data-i18n="statAvg">Session Avg</span>
             <span class="v" id="sAvg">--</span>
+          </div>
+        </div>
+        <div class="live-cost-strip" id="liveCostStrip" style="display:none">
+          <div class="live-cost-main">
+            <span class="live-cost-label" data-i18n="liveCostLabel">Est. API Value</span>
+            <span class="live-cost-val" id="sCost">—</span>
+          </div>
+          <div class="live-cost-meta" id="sCostMeta">
+            <span class="live-cost-pill is-saved" id="sCostSaved" style="display:none"></span>
+            <span class="live-cost-pill is-note" id="sCostNote" style="display:none"></span>
           </div>
         </div>
       </section>

@@ -63,6 +63,19 @@
   --src-gemini: #c084fc;
   --src-pi: #fbbf24;
   --src-hermes: #f472b6;
+  --src-dsh: #60a5fa;
+  --src-zcode: #2dd4bf;
+  --src-copilot: #a78bfa;
+  --src-omp: #fbbf24;
+  --src-prime-agent: #22d3ee;
+  --src-openclaw: #fb7185;
+  --src-qoder: #818cf8;
+  --src-kimi: #34d399;
+  --src-muse: #e879f9;
+  --src-devin: #6ee7b7;
+  --src-jcode: #93c5fd;
+  --src-droid: #fdba74;
+  --src-qwen-code: #c4b5fd;
   --src-default: #4da6ff;
   --pill-bg-mix: 15%;
   --pill-border-mix: 26%;
@@ -182,6 +195,19 @@ html[data-panel-theme="light"] {
   --src-gemini: #7e22ce;
   --src-pi: #a14907;
   --src-hermes: #be185d;
+  --src-dsh: #1d4ed8;
+  --src-zcode: #0f766e;
+  --src-copilot: #6d28d9;
+  --src-omp: #b45309;
+  --src-prime-agent: #0e7490;
+  --src-openclaw: #be123c;
+  --src-qoder: #4338ca;
+  --src-kimi: #047857;
+  --src-muse: #a21caf;
+  --src-devin: #047857;
+  --src-jcode: #1d4ed8;
+  --src-droid: #c2410c;
+  --src-qwen-code: #6d28d9;
   --src-default: #0550ae;
   --pill-bg-mix: 11%;
   --pill-border-mix: 22%;
@@ -1175,6 +1201,19 @@ body {
 .src-gemini { --pill-color: var(--src-gemini); }
 .src-pi { --pill-color: var(--src-pi); }
 .src-hermes { --pill-color: var(--src-hermes); }
+.src-dsh { --pill-color: var(--src-dsh); }
+.src-zcode { --pill-color: var(--src-zcode); }
+.src-copilot { --pill-color: var(--src-copilot); }
+.src-omp { --pill-color: var(--src-omp); }
+.src-prime-agent { --pill-color: var(--src-prime-agent); }
+.src-openclaw { --pill-color: var(--src-openclaw); }
+.src-qoder { --pill-color: var(--src-qoder); }
+.src-kimi { --pill-color: var(--src-kimi); }
+.src-muse { --pill-color: var(--src-muse); }
+.src-devin { --pill-color: var(--src-devin); }
+.src-jcode { --pill-color: var(--src-jcode); }
+.src-droid { --pill-color: var(--src-droid); }
+.src-qwen-code { --pill-color: var(--src-qwen-code); }
 .src-default { --pill-color: var(--src-default); }
 
 .model-name {
@@ -1305,6 +1344,87 @@ body {
 .stat .v.accent,
 .kpi .v.accent {
   color: var(--accent);
+}
+
+.live-cost-strip {
+  background: var(--stat-bg);
+  border: 1px solid var(--stat-border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  cursor: help;
+}
+
+.live-cost-main {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.live-cost-label {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.live-cost-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.live-cost-val.is-unpriced {
+  color: var(--muted);
+}
+
+.live-cost-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.live-cost-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-cost-pill.is-saved {
+  color: var(--good);
+  background: var(--good-soft);
+  border: 1px solid var(--good-border);
+}
+
+.live-cost-pill.is-note {
+  color: var(--muted);
+  background: var(--control-bg);
+  border: 1px solid var(--stat-border);
+}
+
+.live-cost-pill.is-note.is-partial {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
 }
 
 .kpi .v.good {
@@ -2106,11 +2226,40 @@ body {
   font-variant-numeric: tabular-nums;
   text-align: center;
   min-height: 18px;
-  line-height: 18px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: opacity 120ms ease;
+}
+
+.heatmap-day-models {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.heatmap-day-models .dist-bar {
+  height: 5px;
+}
+
+.heatmap-day-models .dist-legend {
+  justify-content: center;
+  gap: 4px 10px;
+  font-size: 10px;
+}
+
+.heatmap-day-models .dist-item {
+  cursor: help;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.heatmap-day-models .dist-item span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: opacity 120ms ease;
 }
 
 .heatmap-foot {
@@ -2227,8 +2376,9 @@ body {
 
 .model-bar-fill {
   height: 100%;
+  min-width: 3px;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--bar-start), var(--bar-end));
+  background: var(--seg-color, linear-gradient(90deg, var(--bar-start), var(--bar-end)));
   transition: width 340ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -2247,6 +2397,23 @@ body {
   font-weight: 600;
 }
 
+/* Model colors follow the panel's resolved color-scheme (light, dark). */
+.model-color-0  { --seg-color: light-dark(#007a51, #34d399); }
+.model-color-1  { --seg-color: light-dark(#557708, #a3e635); }
+.model-color-2  { --seg-color: light-dark(#b125a9, #e879f9); }
+.model-color-3  { --seg-color: light-dark(#7734ce, #be93ff); }
+.model-color-4  { --seg-color: light-dark(#bc4a06, #fb923c); }
+.model-color-5  { --seg-color: light-dark(#00758c, #22d3ee); }
+.model-color-6  { --seg-color: light-dark(#be185d, #f472b6); }
+.model-color-7  { --seg-color: light-dark(#4840c9, #9395ff); }
+.model-color-8  { --seg-color: light-dark(#008079, #5eead4); }
+.model-color-9  { --seg-color: light-dark(#036daa, #51baff); }
+.model-color-10 { --seg-color: light-dark(#986a00, #facc15); }
+.model-color-11 { --seg-color: light-dark(#2157ce, #6593ff); }
+.model-color-12 { --seg-color: light-dark(#cf3047, #ff7185); }
+.model-color-13 { --seg-color: light-dark(#a5402c, #f58d76); }
+.model-color-other { --seg-color: light-dark(#657286, #94a3b8); }
+
 .proj-dot-0 { --seg-color: var(--proj-0); }
 .proj-dot-1 { --seg-color: var(--proj-1); }
 .proj-dot-2 { --seg-color: var(--proj-2); }
@@ -2261,6 +2428,19 @@ body {
 .src-seg-gemini { --seg-color: var(--src-gemini); }
 .src-seg-pi { --seg-color: var(--src-pi); }
 .src-seg-hermes { --seg-color: var(--src-hermes); }
+.src-seg-dsh { --seg-color: var(--src-dsh); }
+.src-seg-zcode { --seg-color: var(--src-zcode); }
+.src-seg-copilot { --seg-color: var(--src-copilot); }
+.src-seg-omp { --seg-color: var(--src-omp); }
+.src-seg-prime-agent { --seg-color: var(--src-prime-agent); }
+.src-seg-openclaw { --seg-color: var(--src-openclaw); }
+.src-seg-qoder { --seg-color: var(--src-qoder); }
+.src-seg-kimi { --seg-color: var(--src-kimi); }
+.src-seg-muse { --seg-color: var(--src-muse); }
+.src-seg-devin { --seg-color: var(--src-devin); }
+.src-seg-jcode { --seg-color: var(--src-jcode); }
+.src-seg-droid { --seg-color: var(--src-droid); }
+.src-seg-qwen-code { --seg-color: var(--src-qwen-code); }
 .src-seg-default { --seg-color: var(--src-default); }
 
 /* ========== 独立浮窗模式（浅色 / 深色 / 自动主题自适应） ========== */

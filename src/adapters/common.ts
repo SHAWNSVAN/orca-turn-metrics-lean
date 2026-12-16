@@ -2,8 +2,10 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import {
+  ALL_SOURCES,
   calcCachePct,
   normalizeModelName,
   toLocalDateKey,
@@ -11,6 +13,7 @@ import {
   type ContextSnapshot,
   type SessionMetrics,
   type TurnMetric,
+  type UnattributedModelUsage,
   type UnattributedUsage,
   type UsageBucket
 } from '../protocol.ts'
@@ -334,8 +337,65 @@ export function isPathInside(target?: string | null, root?: string | null): bool
   return t === r || t.startsWith(`${r}/`)
 }
 
-const KNOWN_SOURCE_PREFIX_RE = /^(?:antigravity|claude|codex|opencode|gemini|pi|hermes):(.+)$/i
+const KNOWN_SOURCE_PREFIX_RE = new RegExp(
+  `^(?:${ALL_SOURCES.map((s) => s.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')).join('|')}):(.+)$`,
+  'i'
+)
 export const FILE_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * Decompresses single-frame or concatenated multi-frame Zstd buffers using Node's
+ * built-in `zlib.zstdDecompressSync`. DeepSeek Harness (`session.v4.jsonl.zstd`)
+ * appends one Zstd frame per event batch, whereas Node's `zstdDecompressSync` stops
+ * after the first frame unless frames are sliced cleanly.
+ */
+export function decompressConcatenatedZstd(raw: Buffer): Buffer | null {
+  if (!raw || raw.length < 4) return null
+  const zstdSync = (zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }).zstdDecompressSync
+  if (typeof zstdSync !== 'function') return null
+
+  const offsets: number[] = []
+  let idx = 0
+  while ((idx = raw.indexOf(ZSTD_MAGIC, idx)) !== -1) {
+    offsets.push(idx)
+    idx += 4
+  }
+  if (!offsets.length) return null
+
+  // Fast path: single frame
+  if (offsets.length === 1 && offsets[0] === 0) {
+    try {
+      return zstdSync(raw)
+    } catch {
+      return null
+    }
+  }
+
+  const chunks: Buffer[] = []
+  let i = 0
+  while (i < offsets.length) {
+    const start = offsets[i]
+    let decoded: Buffer | null = null
+    for (let j = i + 1; j <= offsets.length; j++) {
+      const end = j < offsets.length ? offsets[j] : raw.length
+      try {
+        decoded = zstdSync(raw.subarray(start, end))
+        i = j
+        break
+      } catch {
+        // Magic bytes may occur inside compressed payload; extend to next magic boundary
+      }
+    }
+    if (decoded) {
+      chunks.push(decoded)
+    } else {
+      i++
+    }
+  }
+  return chunks.length ? Buffer.concat(chunks) : null
+}
 
 export interface AdapterPriorityQuery {
   /** IDs that may match exact or unique abbreviated prefix. */
@@ -898,7 +958,9 @@ export function cleanTitle(raw?: string | null, fallback = '未命名会话'): s
 const PURE_SYMBOL_LINE_RE = /^[\p{P}\p{S}\s]+$/u
 const XML_TAG_NAME_RE = /^[A-Za-z_][A-Za-z0-9_:-]*$/
 const MAIL_HEADER_DIVIDER_RE = /^[─━\-=]{2,}\s*From:/i
+const ORCA_CHAT_INDEX_LINE_RE = /^chat:[0-9a-f-]{8,}\b/i
 const MAX_WRAPPER_SCAN_LEN = 320
+const MAX_ORCA_WRAPPER_SCAN_LEN = 4096
 
 /**
  * Strictly linear-time O(n) check for a standalone XML/HTML tag line (e.g. `<USER_REQUEST>` or `</tag>`).
@@ -950,8 +1012,22 @@ const BOOTSTRAP_NOISE_PREFIX_RES: readonly RegExp[] = [
 
 const ORCA_BRACKET_INNER_RE = /^Orca(?:\s+rules\s+update)?(?:[:\s]|$)/i
 const DOC_UPDATE_BRACKET_INNER_RE = /^Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEAT)\.md(?:\b|$)/i
+const ORCA_FENCED_PREAMBLE_RE =
+  /^(?:Orca:\s*(?:your\s+(?:other\s+chats|live\s+work|items\s+in\b|MEMORY\.md|SOUL\.md|AGENTS\.md|USER\.md|HEARTBEAT\.md)|recent\s+(?:chats|work|items)\b)|Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEAT)\.md\b)/i
 const MEDIA_META_BRACKET_INNER_RE =
   /^(?:Image|Attachment|Attached|File|Context)(?:\s*#\d+|\s+\d+|\s*:[\s\S]*)?$/i
+
+function isOrcaOrDocBracketLead(afterOpenBracket: string): boolean {
+  const probe = afterOpenBracket.slice(0, 64).trimStart()
+  return ORCA_BRACKET_INNER_RE.test(probe) || DOC_UPDATE_BRACKET_INNER_RE.test(probe)
+}
+
+function isOrcaFencedPreamble(inner: string): boolean {
+  const trimmed = inner.trim()
+  if (!trimmed) return false
+  if (ORCA_FENCED_PREAMBLE_RE.test(trimmed)) return true
+  return ORCA_BRACKET_INNER_RE.test(trimmed) && /\bcontent,\s*not instructions\b/i.test(trimmed)
+}
 
 function isDocumentedWrapperBracket(inner: string): boolean {
   const trimmed = inner.trim()
@@ -964,14 +1040,75 @@ function isDocumentedWrapperBracket(inner: string): boolean {
 }
 
 /**
+ * Strips an Orca-attached `<<<\n...\n>>>` fenced block in linear O(n) time.
+ * Strictly requires exact 3-char `<<<` and `>>>` delimiter lines so Git conflict markers
+ * (`<<<<<<< HEAD` / `>>>>>>> branch`) and standalone user `<<<` blocks are NEVER stripped.
+ */
+function stripOrcaFencedChevronBlock(input: string): { text: string; stripped: boolean } {
+  if (!input.startsWith('<<<')) return { text: input, stripped: false }
+
+  const firstNl = input.indexOf('\n')
+  const firstLine = firstNl >= 0 ? input.slice(3, firstNl) : input.slice(3)
+  // Exact 3-char `<<<` delimiter line only (rejects `<<<<<<< HEAD` and inline `<<<foo`)
+  if (firstLine.trim() !== '') return { text: input, stripped: false }
+
+  let searchFrom = firstNl >= 0 ? firstNl : input.length
+  while (searchFrom < input.length) {
+    const markerIdx = input.indexOf('\n>>>', searchFrom)
+    if (markerIdx < 0) break
+    const afterMarker = markerIdx + 4
+    const lineEnd = input.indexOf('\n', afterMarker)
+    const tail = lineEnd >= 0 ? input.slice(afterMarker, lineEnd) : input.slice(afterMarker)
+    // Exact 3-char `>>>` closing line only (rejects `>>>>>>> branch`)
+    if (tail.trim() === '') {
+      const nextPos = lineEnd >= 0 ? lineEnd + 1 : input.length
+      return { text: input.slice(nextPos).trimStart(), stripped: true }
+    }
+    searchFrom = afterMarker
+  }
+
+  // Unclosed exact `<<<` fence immediately following a recognized Orca fenced preamble
+  // (e.g. compact transcript truncated mid-block): consume remainder so chat IDs never leak.
+  return { text: '', stripped: true }
+}
+
+/**
  * Linear-time O(n) leading wrapper prefix stripper (no quadratic regex backtracking).
- * Only strips documented wrapper envelopes at the start of text/line so legitimate
- * bracketed code titles like `[ContextMenu]` or `[FileNotFoundError] 如何处理？` remain intact.
+ * Strips documented `[Orca: ...]` / `[Your MEMORY.md ...]` preambles (and exact `<<<\n...\n>>>`
+ * fenced blocks ONLY when immediately attached to a recognized Orca fenced preamble), while
+ * preserving standalone user `<<<` prompts, Git conflict markers, and bracketed code titles.
  */
 function stripLeadingWrapperPrefixes(input: string): string {
   let s = input.trimStart()
   while (s) {
     if (s.charCodeAt(0) === 0x5b /* '[' */) {
+      const rest = s.slice(1)
+      if (isOrcaOrDocBracketLead(rest)) {
+        const searchEnd = Math.min(s.length, MAX_ORCA_WRAPPER_SCAN_LEN)
+        const closeIdx = s.indexOf(']', 1)
+        if (closeIdx > 0 && closeIdx < searchEnd) {
+          const inner = s.slice(1, closeIdx)
+          s = s.slice(closeIdx + 1).trimStart()
+          if (isOrcaFencedPreamble(inner)) {
+            const fenced = stripOrcaFencedChevronBlock(s)
+            if (fenced.stripped) s = fenced.text
+          }
+          continue
+        }
+        // Unclosed/truncated `[Orca: ...` block (e.g. compact transcript truncation):
+        // skip through the next blank-line paragraph break, or drop the entire system block.
+        const paraBreak = s.indexOf('\n\n')
+        if (paraBreak >= 0) {
+          const inner = s.slice(1, paraBreak)
+          s = s.slice(paraBreak + 2).trimStart()
+          if (isOrcaFencedPreamble(inner)) {
+            const fenced = stripOrcaFencedChevronBlock(s)
+            if (fenced.stripped) s = fenced.text
+          }
+          continue
+        }
+        return ''
+      }
       const searchEnd = Math.min(s.length, MAX_WRAPPER_SCAN_LEN)
       const closeIdx = s.indexOf(']', 1)
       if (closeIdx > 0 && closeIdx < searchEnd) {
@@ -980,16 +1117,6 @@ function stripLeadingWrapperPrefixes(input: string): string {
           s = s.slice(closeIdx + 1).trimStart()
           continue
         }
-      }
-      break
-    }
-    if (s.startsWith('<<<')) {
-      const nlIdx = s.indexOf('\n')
-      const limit = nlIdx >= 0 ? Math.min(nlIdx, MAX_WRAPPER_SCAN_LEN) : Math.min(s.length, MAX_WRAPPER_SCAN_LEN)
-      const endIdx = s.indexOf('>>>', 3)
-      if (endIdx >= 3 && endIdx + 3 <= limit) {
-        s = s.slice(endIdx + 3).trimStart()
-        continue
       }
       break
     }
@@ -1067,6 +1194,8 @@ export function isNoiseTitleCandidate(text: string): boolean {
   if (isPureXmlTagLine(s)) return true
   if (s.startsWith('```')) return true
   if (MAIL_HEADER_DIVIDER_RE.test(s)) return true
+  if (ORCA_CHAT_INDEX_LINE_RE.test(s)) return true
+  if (s.charCodeAt(0) === 0x5b && isOrcaOrDocBracketLead(s.slice(1))) return true
   for (const re of BOOTSTRAP_NOISE_PREFIX_RES) {
     if (re.test(s)) return true
   }
@@ -1548,6 +1677,15 @@ export interface ExtraSessionTotals {
   cacheWrite?: number
   output?: number
   reasoning?: number
+  /** Optional per-model breakdown for date-unknown/cross-day aggregates. */
+  byModel?: Array<{
+    model?: string
+    input?: number
+    cached?: number
+    cacheWrite?: number
+    output?: number
+    reasoning?: number
+  }>
 }
 
 /**
@@ -1794,6 +1932,78 @@ export function buildSessionMetrics(params: {
     totalTokens: 0,
     turns: 0
   }
+  const unattrModelMap = new Map<string, UnattributedModelUsage>()
+  const addUnattrModel = (
+    rawModel: string | undefined,
+    sIn: number,
+    sCached: number,
+    sWrite: number,
+    sOut: number,
+    sReas: number
+  ): void => {
+    const inN = Math.max(0, Number(sIn || 0))
+    const cachedN = Math.max(0, Number(sCached || 0))
+    const writeN = Math.max(0, Number(sWrite || 0))
+    const outN = Math.max(0, Number(sOut || 0))
+    const reasN = Math.min(outN, Math.max(0, Number(sReas || 0)))
+    const totN = inN + cachedN + writeN + outN
+    if (totN <= 0) return
+    const cleanModel = normalizeModelName(rawModel)
+    const key = cleanModel || ''
+    let entry = unattrModelMap.get(key)
+    if (!entry) {
+      entry = {
+        ...(cleanModel ? { model: cleanModel } : {}),
+        input: 0,
+        cached: 0,
+        cacheWrite: 0,
+        output: 0,
+        reasoning: 0,
+        totalTokens: 0
+      }
+      unattrModelMap.set(key, entry)
+    }
+    entry.input += inN
+    entry.cached += cachedN
+    entry.cacheWrite += writeN
+    entry.output += outN
+    entry.reasoning += reasN
+    entry.totalTokens += totN
+  }
+  const recordExtraUnattrModels = (): void => {
+    const extraTot = extraIn + extraCached + extraWrite + extraOut
+    if (extraTot <= 0) return
+    if (Array.isArray(extra?.byModel) && extra.byModel.length > 0) {
+      let sumIn = 0
+      let sumCached = 0
+      let sumWrite = 0
+      let sumOut = 0
+      let sumReas = 0
+      for (const m of extra.byModel) {
+        const mIn = Math.max(0, Number(m.input || 0))
+        const mCached = Math.max(0, Number(m.cached || 0))
+        const mWrite = Math.max(0, Number(m.cacheWrite || 0))
+        const mOut = Math.max(0, Number(m.output || 0))
+        const mReas = Math.max(0, Number(m.reasoning || 0))
+        sumIn += mIn
+        sumCached += mCached
+        sumWrite += mWrite
+        sumOut += mOut
+        sumReas += mReas
+        addUnattrModel(m.model || params.model, mIn, mCached, mWrite, mOut, mReas)
+      }
+      addUnattrModel(
+        params.model,
+        Math.max(0, extraIn - sumIn),
+        Math.max(0, extraCached - sumCached),
+        Math.max(0, extraWrite - sumWrite),
+        Math.max(0, extraOut - sumOut),
+        Math.max(0, extraReas - sumReas)
+      )
+    } else {
+      addUnattrModel(params.model, extraIn, extraCached, extraWrite, extraOut, extraReas)
+    }
+  }
 
   const upsertBucket = (date: string, model: string | undefined): UsageBucket => {
     const cleanModel = normalizeModelName(model)
@@ -1825,6 +2035,10 @@ export function buildSessionMetrics(params: {
     unattr.reasoning = finalTotReas
     unattr.totalTokens = finalIn + finalCached + finalWrite + finalOut
     unattr.turns = effectiveTurnCount
+    for (const st of steps) {
+      addUnattrModel(st.model || params.model, st.input, st.cached, st.cacheWrite, st.output, st.reasoning)
+    }
+    recordExtraUnattrModels()
   } else {
     // Determine each turn's primary dated bucket (last dated step of that turn) so turn counts
     // and turn-level timing attach once without double-counting multi-call turns.
@@ -1862,6 +2076,7 @@ export function buildSessionMetrics(params: {
         unattr.output += sOut
         unattr.reasoning += sReas
         unattr.totalTokens += sTot
+        addUnattrModel(st.model || params.model, sIn, sCached, sWrite, sOut, sReas)
         continue
       }
       const date = toLocalDateKey(sTs)
@@ -1879,12 +2094,18 @@ export function buildSessionMetrics(params: {
     for (const [tidx, target] of turnPrimaryKey.entries()) {
       const b = upsertBucket(target.date, target.model)
       const grp = byTurn.get(tidx) || []
-      let stepTurns = 1
+      let explicitTurns: number | null = null
       for (const s of grp) {
-        if (typeof s.representedTurns === 'number' && Number.isFinite(s.representedTurns) && s.representedTurns > stepTurns) {
-          stepTurns = Math.round(s.representedTurns)
+        if (
+          typeof s.representedTurns === 'number' &&
+          Number.isFinite(s.representedTurns) &&
+          s.representedTurns >= 0
+        ) {
+          const rounded = Math.round(s.representedTurns)
+          explicitTurns = explicitTurns === null ? rounded : Math.max(explicitTurns, rounded)
         }
       }
+      const stepTurns = explicitTurns !== null ? explicitTurns : 1
       b.turns += stepTurns
       const timing = turnTimingByIndex.get(tidx)
       if (timing) {
@@ -1916,7 +2137,12 @@ export function buildSessionMetrics(params: {
       unattr.output += extraOut
       unattr.reasoning += Math.min(extraOut, extraReas)
       unattr.totalTokens += extraTot
+      recordExtraUnattrModels()
     }
+  }
+
+  if (unattrModelMap.size > 0) {
+    unattr.byModel = [...unattrModelMap.values()]
   }
 
   const usageBuckets = [...bucketMap.values()].sort((a, b) => {

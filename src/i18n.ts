@@ -7,6 +7,7 @@ import {
   fmtTps,
   type CacheHealthInfo,
   type ClickOpenMode,
+  type FocusedAgentInfo,
   type FollowMode,
   type LanguagePreference,
   type ResolvedLanguage,
@@ -154,7 +155,8 @@ export function buildStatusBarTooltip(
   focusedName?: string,
   lang: ResolvedLanguage = 'zh',
   cacheHealth?: CacheHealthInfo | null,
-  hideCostEstimates = false
+  hideCostEstimates = false,
+  focusedAgent?: FocusedAgentInfo | null
 ): string {
   const safeFocused = focusedName ? clampTooltipSegment(focusedName, 80) : undefined
   const freshness = session ? formatTooltipCacheFreshness(cacheHealth, lang, hideCostEstimates) : ''
@@ -164,12 +166,15 @@ export function buildStatusBarTooltip(
     const actionHint =
       clickOpenMode === 'popover' ? 'Click to toggle popover' : 'Click to toggle panel'
     if (!session) {
+      const agentLabel = focusedAgent?.name ? clampTooltipSegment(focusedAgent.name, 40) : ''
       const text =
-        followMode === 'empty-chat'
-          ? `New chat${safeFocused ? ` (${safeFocused})` : ''} — send a message to start tracking · ${actionHint}`
-          : followMode === 'workspace-empty'
-            ? `No turns yet${safeFocused ? ` (${safeFocused})` : ''} · ${actionHint}`
-            : `No recent session detected · ${actionHint}`
+        followMode === 'unsupported-agent'
+          ? `${agentLabel || 'Active agent'}${safeFocused ? ` (${safeFocused})` : ''} does not write local token usage logs · ${actionHint}`
+          : followMode === 'empty-chat'
+            ? `${agentLabel ? `${agentLabel} · ` : ''}New chat${safeFocused ? ` (${safeFocused})` : ''} — send a message to start tracking · ${actionHint}`
+            : followMode === 'workspace-empty'
+              ? `No turns yet${safeFocused ? ` (${safeFocused})` : ''} · ${actionHint}`
+              : `No recent session detected · ${actionHint}`
       return clampTooltipSegment(text, STATUS_BAR_TOOLTIP_MAX_LEN)
     }
     const meta = SOURCE_LABELS[session.source]
@@ -214,12 +219,15 @@ export function buildStatusBarTooltip(
   const actionHint =
     clickOpenMode === 'popover' ? '点击展开/收起上方浮窗' : '点击展开/收起详情面板'
   if (!session) {
+    const agentLabel = focusedAgent?.name ? clampTooltipSegment(focusedAgent.name, 40) : ''
     const text =
-      followMode === 'empty-chat'
-        ? `新建对话${safeFocused ? `（${safeFocused}）` : ''}，发送首条消息后开始统计 · ${actionHint}`
-        : followMode === 'workspace-empty'
-          ? `当前会话${safeFocused ? `（${safeFocused}）` : ''}暂无记录 · ${actionHint}`
-          : `暂未检测到近期会话 · ${actionHint}`
+      followMode === 'unsupported-agent'
+        ? `${agentLabel || '当前 Agent'}${safeFocused ? `（${safeFocused}）` : ''} 未写入本地 Token 用量日志 · ${actionHint}`
+        : followMode === 'empty-chat'
+          ? `${agentLabel ? `${agentLabel} · ` : ''}新建对话${safeFocused ? `（${safeFocused}）` : ''}，发送首条消息后开始统计 · ${actionHint}`
+          : followMode === 'workspace-empty'
+            ? `当前会话${safeFocused ? `（${safeFocused}）` : ''}暂无记录 · ${actionHint}`
+            : `暂未检测到近期会话 · ${actionHint}`
     return clampTooltipSegment(text, STATUS_BAR_TOOLTIP_MAX_LEN)
   }
   const meta = SOURCE_LABELS[session.source]

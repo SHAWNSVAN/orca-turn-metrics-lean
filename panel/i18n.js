@@ -48,6 +48,7 @@
         'workspace-recent': '当前会话',
         'empty-chat': '新对话',
         'workspace-empty': '新对话',
+        'unsupported-agent': '无本地日志',
         'global-fallback': '全局最近'
       },
       followBtn: '跟随工作区',
@@ -115,6 +116,7 @@
       exportCsvFailed: '导出 CSV 失败',
       exportCsvNoData: '暂无可导出数据',
       noPublicRates: '无官方 API 单价',
+      noPublicRateShort: '无官方单价',
       unpricedModel: '无官方 API 单价',
       unpricedModelCard: '— 无官方 API 单价',
       noPublicRatesTitle: '所选范围内模型暂无官方公开 API 单价（如内部组件 ID、自定义代理别名、免费预览或本地模型），显示为 — 而非 $0.00。',
@@ -175,10 +177,13 @@
       noRecentSession: '暂未检测到近期会话',
       newChatPill: '新对话',
       newChatEmptyTitle: '当前为新建对话，发送第一条消息后开始统计',
+      unsupportedAgentFallback: '当前 Agent',
       statInput: '输入 / 未命中',
       statCached: '缓存命中',
       statOutput: '输出（含思考）',
       statAvg: '会话均值',
+      liveCostLabel: '官方 API 估值',
+      liveCostDisclaimer: '按官方公开 API 刊例价估算（与用量历史同口径，非订阅账单实付）。',
       turnBreakdownTitle: '回合明细',
       emptyTurns: '暂无回合记录',
       recentSessionsTitle: '全部 Agent 近期会话',
@@ -219,6 +224,7 @@
         'workspace-recent': 'Workspace',
         'empty-chat': 'New Chat',
         'workspace-empty': 'New Chat',
+        'unsupported-agent': 'No Local Logs',
         'global-fallback': 'Recent'
       },
       followBtn: 'Follow',
@@ -286,6 +292,7 @@
       exportCsvFailed: 'CSV export failed',
       exportCsvNoData: 'No data to export',
       noPublicRates: 'No official API rate',
+      noPublicRateShort: 'No official rate',
       unpricedModel: 'No official API rate',
       unpricedModelCard: '— No official API rate',
       noPublicRatesTitle: 'No published official vendor API rates exist for the models in this range (e.g. internal component IDs, private proxy aliases, free preview aliases, or local models). Shown as — instead of $0.00.',
@@ -346,10 +353,13 @@
       noRecentSession: 'No recent session detected',
       newChatPill: 'New Chat',
       newChatEmptyTitle: 'New chat — metrics will appear after your first message',
+      unsupportedAgentFallback: 'Active agent',
       statInput: 'Input (uncached)',
       statCached: 'Cache Hit',
       statOutput: 'Output (incl. thinking)',
       statAvg: 'Session Avg',
+      liveCostLabel: 'Est. API Value',
+      liveCostDisclaimer: 'Estimated using official vendor API list prices (matches Usage History; not subscription billing).',
       turnBreakdownTitle: 'Turn Breakdown',
       emptyTurns: 'No turns recorded',
       recentSessionsTitle: 'Recent Sessions (All Agents)',
@@ -517,29 +527,143 @@
       : `原始官方 API 单价（每百万 Token）：输入 $${inp} · 缓存读 $${cached} · 输出 $${out}`
   }
 
+  function formatLiveCostSaved(savedStr, lang) {
+    return lang === 'en' ? `Saved ${savedStr}` : `缓存已省 ${savedStr}`
+  }
+
+  function formatLiveCostCoverageShort(coveragePct, lang) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    return lang === 'en' ? `${pct}% priced` : `覆盖 ${pct}%`
+  }
+
+  function formatLiveCostTooltip(cost, fmtTokensFn, fmtCostFn, lang) {
+    const d = dict(lang)
+    if (!cost || !(cost.totalTokens > 0)) return ''
+    const cov = cost.pricingCoverage
+    if (cost.pricedTokens <= 0 || cost.estimatedCostUsd == null) {
+      return d.noPublicRatesTitle
+    }
+    const lines = []
+    const models = Array.isArray(cost.models) ? cost.models : []
+    if (models.length > 1) {
+      for (const m of models.slice(0, 4)) {
+        const name = translateModelName(m.model, lang)
+        const tokStr = fmtTokensFn(m.totalTokens)
+        if (m.hasPublicRate && m.estimatedCostUsd != null) {
+          const usdStr = fmtCostFn(m.estimatedCostUsd > 0 ? m.estimatedCostUsd : 0.0001)
+          lines.push(`${name}: ${usdStr} (${tokStr})`)
+        } else {
+          lines.push(`${name}: — ${d.unpricedModel} (${tokStr})`)
+        }
+      }
+      if (cost.officialRate) {
+        lines.push(formatOfficialModelRateTitle(cost.officialRate, lang))
+      }
+    } else if (cost.officialRate) {
+      lines.push(formatOfficialModelRateTitle(cost.officialRate, lang))
+    }
+    if (cost.savedUsd > 0) {
+      const savedStr = fmtCostFn(cost.savedUsd)
+      if (savedStr && savedStr !== '-') {
+        lines.push(
+          lang === 'en'
+            ? `Cache read savings: ${savedStr} vs standard input rate`
+            : `缓存命中节省：${savedStr}（相较标准输入价）`
+        )
+      }
+    }
+    if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
+      lines.push(
+        formatPricingCoverageTitle(
+          cov.coveragePct,
+          fmtTokensFn(cov.pricedTokens),
+          fmtTokensFn(cost.totalTokens),
+          cov.unpricedModelCount,
+          lang
+        )
+      )
+    }
+    lines.push(d.liveCostDisclaimer)
+    return lines.join('\n')
+  }
+
   function formatProjectPartialCoverage(coveragePct, lang) {
     const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
     return lang === 'en' ? `(${pct}% priced)` : `（覆盖 ${pct}%）`
   }
 
-  function formatHeatmapDayTip(day, tokensStr, lang) {
+  function formatHeatmapDayCostSeg(day, lang, opts) {
+    if (!opts || opts.showValue === false) return ''
+    const cov = day.pricingCoverage
+    if (cov && cov.pricedTokens === 0) {
+      return dict(lang).noPublicRateShort
+    }
+    if (day.estimatedCostUsd == null || !Number.isFinite(day.estimatedCostUsd)) {
+      return ''
+    }
+    const fmtCostFn = typeof opts.fmtCost === 'function' ? opts.fmtCost : null
+    if (!fmtCostFn) return ''
+    const rawUsd = day.estimatedCostUsd > 0 ? day.estimatedCostUsd : 0.0001
+    const usdStr = fmtCostFn(rawUsd)
+    if (!usdStr || usdStr === '-') return ''
+    const estStr = usdStr.startsWith('<') ? usdStr : `~${usdStr}`
+    if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
+      const pct = Math.min(99, Math.max(1, Math.round(cov.coveragePct)))
+      return lang === 'en' ? `${estStr} (${pct}% priced)` : `${estStr} (${pct}% 计价)`
+    }
+    return estStr
+  }
+
+  function formatHeatmapDayTip(day, tokensStr, lang, opts) {
     if (day.totalTokens > 0) {
+      const costSeg = formatHeatmapDayCostSeg(day, lang, opts)
+      const costPart = costSeg ? ` · ${costSeg}` : ''
       if (lang === 'en') {
-        return `${day.date} · ${tokensStr} tokens · ${day.sessions} ${plural(day.sessions, 'session', 'sessions')} · ${day.turns} ${plural(day.turns, 'turn', 'turns')}`
+        return `${day.date} · ${tokensStr} tokens${costPart} · ${day.sessions} ${plural(day.sessions, 'session', 'sessions')} · ${day.turns} ${plural(day.turns, 'turn', 'turns')}`
       }
-      return `${day.date} · ${tokensStr} tokens · ${day.sessions} 会话 · ${day.turns} 回合`
+      return `${day.date} · ${tokensStr} tokens${costPart} · ${day.sessions} 会话 · ${day.turns} 回合`
     }
     return lang === 'en' ? `${day.date} · No activity` : `${day.date} · 无活动记录`
   }
 
-  function formatHeatmapDayTitle(day, tokensStr, lang) {
+  function formatHeatmapDayTitle(day, tokensStr, lang, opts) {
     if (day.totalTokens > 0) {
+      const costSeg = formatHeatmapDayCostSeg(day, lang, opts)
+      const costPart = costSeg ? ` · ${costSeg}` : ''
       if (lang === 'en') {
-        return `${day.date}: ${tokensStr} tokens (${day.sessions} ${plural(day.sessions, 'session', 'sessions')} / ${day.turns} ${plural(day.turns, 'turn', 'turns')})`
+        return `${day.date}: ${tokensStr} tokens${costPart} (${day.sessions} ${plural(day.sessions, 'session', 'sessions')} / ${day.turns} ${plural(day.turns, 'turn', 'turns')})`
       }
-      return `${day.date}: ${tokensStr} tokens (${day.sessions} 会话 / ${day.turns} 回合)`
+      return `${day.date}: ${tokensStr} tokens${costPart} (${day.sessions} 会话 / ${day.turns} 回合)`
     }
     return `${day.date}: 0 tokens`
+  }
+
+  function formatDayModelTooltip(entry, tokensStr, pctStr, lang, opts) {
+    const showValue = !opts || opts.showValue !== false
+    const fmtCostFn = opts && typeof opts.fmtCost === 'function' ? opts.fmtCost : null
+    const base = `${entry.name}: ${tokensStr} tokens (${pctStr}%)`
+    if (!showValue) return base
+    if (entry.hasOfficialRate && entry.estimatedCostUsd != null && fmtCostFn) {
+      const rawUsd = entry.estimatedCostUsd > 0 ? entry.estimatedCostUsd : 0.0001
+      const usdStr = fmtCostFn(rawUsd)
+      if (usdStr && usdStr !== '-') {
+        const estStr = usdStr.startsWith('<') ? usdStr : `~${usdStr}`
+        if (entry.isPartial) {
+          return lang === 'en'
+            ? `${base} · ${estStr} (partial)`
+            : `${base} · ${estStr}（部分计价）`
+        }
+        return `${base} · ${estStr}`
+      }
+    }
+    if (entry.hasOfficialRate === false) {
+      return `${base} · ${dict(lang).noPublicRateShort}`
+    }
+    return base
+  }
+
+  function formatOtherLabelShort(lang) {
+    return lang === 'en' ? 'Other' : '其他'
   }
 
   function formatOtherBucket(count, lang) {
@@ -561,6 +685,14 @@
     return lang === 'en'
       ? `No turns recorded yet (${wsName})`
       : `当前会话（${wsName}）暂无已记录回合`
+  }
+
+  function formatUnsupportedAgentTitle(agentName, lang) {
+    const d = dict(lang)
+    const name = typeof agentName === 'string' && agentName.trim() ? agentName.trim() : d.unsupportedAgentFallback
+    return lang === 'en'
+      ? `${name} does not write local token usage logs`
+      : `${name} 未向本地写入 Token 用量日志`
   }
 
   function formatSessionMeta(tokensStr, cachePct, turns, tpsStr, lang) {
@@ -848,13 +980,19 @@
     formatPricingCoverageTitle,
     formatOfficialModelRateShort,
     formatOfficialModelRateTitle,
+    formatLiveCostSaved,
+    formatLiveCostCoverageShort,
+    formatLiveCostTooltip,
     formatProjectPartialCoverage,
     formatHeatmapDayTip,
     formatHeatmapDayTitle,
+    formatDayModelTooltip,
+    formatOtherLabelShort,
     formatOtherBucket,
     formatTurnSummary,
     formatSessionCount,
     formatEmptyWorkspaceTitle,
+    formatUnsupportedAgentTitle,
     formatSessionMeta,
     formatLangButton,
     formatDurationShort,

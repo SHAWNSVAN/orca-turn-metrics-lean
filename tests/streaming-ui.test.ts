@@ -473,6 +473,59 @@ test('worker settings.onDidChange honors stopped guard after deactivate() while 
   assert.equal(postCallsAfterDeactivate, 0)
 })
 
+test('daily model colors survive rank changes and resolve collisions for both segments and dots', () => {
+  const { ui, getEl } = loadPanelUI()
+  const colors = (...models: string[]): string[] => {
+    const modelBreakdown = models.map((model) => ({ model, totalTokens: 1 }))
+    ui.renderHeatmapDayModels({ totalTokens: models.length, modelBreakdown }, true)
+    const [bar, legend] = getEl('heatmapDayModels').children
+    return bar.children.map((seg: any, i: number) => {
+      const color = seg.className.split(' ')[1]
+      assert.equal(legend.children[i]._dot.className, `dist-dot ${color}`)
+      return color
+    })
+  }
+
+  const models = ['gpt-6.1-sol', 'gpt-6.3-astra', 'DeepSeek-V4.1-Flash', 'gemini-4-neon-high', 'claude-sonnet-4-5']
+  const solo = models.map((name) => colors(name)[0])
+  assert.equal(new Set(solo).size, models.length)
+  assert.deepEqual(colors(...models.slice(0, 4).reverse()), solo.slice(0, 4).reverse())
+  assert.deepEqual(colors(...models), [...solo.slice(0, 3), 'model-color-other'])
+
+  // model-1 and model-14 hash to the same slot. Preserve model-2's adjacent slot.
+  assert.equal(colors('model-1')[0], colors('model-14')[0])
+  const mixed = colors('model-1', 'model-14', 'model-2', 'model-3')
+  assert.equal(new Set(mixed).size, 4)
+  assert.equal(mixed[2], colors('model-2')[0])
+  assert.deepEqual(colors('model-3', 'model-2', 'model-14', 'model-1'), mixed.reverse())
+})
+
+test('tiny shares show <1% in daily and history labels and tooltips, but true zeros stay 0%', () => {
+  const { ui, getEl } = loadPanelUI()
+  ui.renderHeatmapDayModels({
+    totalTokens: 1000,
+    modelBreakdown: [{ model: 'main', totalTokens: 999 }, { model: 'tiny', totalTokens: 1 }]
+  }, true)
+  const daily = getEl('heatmapDayModels')
+  const item = daily._legendEl.children[1]
+  assert.equal(item._label.textContent, 'tiny <1%')
+  assert.match(item.title, /\(<1%\)/)
+  assert.equal(daily._barEl.children[1].title, item.title)
+  assert.equal(daily._barEl.children[1].style.display, '')
+
+  const dist = getEl('agentDist')
+  for (const [totalTokens, sharePct, expected] of [[0, 0, '0%'], [1, 0, '<1%'], [10, 0.1, '0.1%']] as const) {
+    ui.patchDistContainer(dist, [{ key: 'a', name: 'A', totalTokens, sharePct }], true)
+    const seg = dist._barEl.children[0]
+    const legend = dist._legendEl.children[0]
+    assert.equal(legend._label.textContent, `A ${expected}`)
+    assert.ok(seg.title.endsWith(`(${expected})`))
+    assert.equal(legend.title, seg.title)
+    assert.equal(seg.style.display, totalTokens ? '' : 'none')
+    assert.equal(seg.style.width, `${sharePct}%`)
+  }
+})
+
 test('patchDistContainer recovers #projectDist and #agentDist after non-empty -> empty -> non-empty range transitions', () => {
   const { ui, getEl } = loadPanelUI()
 

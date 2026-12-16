@@ -534,7 +534,20 @@ test('worker normalizes cacheTtlMinutes & compactRecommendK, handles setCacheExp
     enableOpenCode: false,
     enableGemini: false,
     enablePi: false,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const settingsListeners: Array<() => void> = []
@@ -651,7 +664,20 @@ test('worker updates status bar immediately when a real session transitions from
     enableOpenCode: false,
     enableGemini: false,
     enablePi: true,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const settingsListeners: Array<() => void> = []
@@ -1096,7 +1122,20 @@ test('worker setCacheExpiryWarningEnabled RPC and settings.onDidChange toggle st
     enableOpenCode: false,
     enableGemini: false,
     enablePi: true,
-    enableHermes: false
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
   }
   const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
   const settingsListeners: Array<() => void> = []
@@ -1322,7 +1361,20 @@ test('regression: file adapter cache hits recompute running dynamically and work
           enableOpenCode: false,
           enableGemini: false,
           enablePi: true,
-          enableHermes: false
+          enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
         }),
         set: async () => undefined,
         onDidChange: () => ({ dispose() {} })
@@ -1449,7 +1501,20 @@ test('regression: worker getState refreshes stale updatedAt/cacheHealth and pane
         enableOpenCode: false,
         enableGemini: false,
         enablePi: true,
-        enableHermes: false
+        enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
       }),
       set: async () => undefined,
       onDidChange: () => ({ dispose() {} })
@@ -1874,7 +1939,20 @@ test('regression: 1-day-old idle/waiting/cross-workspace sessions never report r
           enableOpenCode: false,
           enableGemini: false,
           enablePi: true,
-          enableHermes: false
+          enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
         }),
         set: async () => undefined,
         onDidChange: () => ({ dispose() {} })
