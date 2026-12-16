@@ -47,6 +47,12 @@ export interface PickSessionOptions {
    */
   strictWorkspaceIsolation?: boolean
   focusedHint?: FocusedSessionHint | null
+  /**
+   * Lower-precedence agent terminal hint inferred from `workspace.readContext().terminals`
+   * + `agents.list` when Orca omits `activeTerminalId`/`activeAgent` and no structured chat
+   * tab is active. Enforces strict per-agent isolation without overriding explicit focus/tabs.
+   */
+  inferredTerminalHint?: FocusedSessionHint | null
   terminalSessionMap?: Map<string, string>
   /** Optional provider recorded per terminalId from `agents.list`. */
   terminalProviderMap?: Map<string, AgentSource>
@@ -374,31 +380,35 @@ export function pickActiveSession(
 
   const matchesFocus = (s: SessionMetrics): boolean => isSessionInFocusedWorkspace(s, opts)
 
-  // 1. Official focused-session hint (PR #56974 / #44955 / #32012)
-  if (opts.focusedHint) {
+  const evaluateHint = (
+    hint: FocusedSessionHint,
+    allowSameActiveTab: boolean,
+    isInferred = false
+  ): PickSessionResult | null => {
     const candidateIds: string[] = []
     const pushCand = (id?: string | null) => {
       if (id && !candidateIds.includes(id)) candidateIds.push(id)
     }
-    pushCand(opts.focusedHint.providerSessionId)
-    if (opts.focusedHint.terminalId && opts.terminalSessionMap) {
-      pushCand(opts.terminalSessionMap.get(opts.focusedHint.terminalId))
+    pushCand(hint.providerSessionId)
+    if (hint.terminalId && opts.terminalSessionMap) {
+      pushCand(opts.terminalSessionMap.get(hint.terminalId))
     }
     const sameActiveTab = Boolean(
-      opts.focusedHint.orcaSessionId &&
+      allowSameActiveTab &&
+        hint.orcaSessionId &&
         opts.activeTabOrcaSessionId &&
-        opts.focusedHint.orcaSessionId.trim().toLowerCase() ===
+        hint.orcaSessionId.trim().toLowerCase() ===
           opts.activeTabOrcaSessionId.trim().toLowerCase()
     )
     if (sameActiveTab && opts.activeTabNativeIds?.length) {
       for (const nid of opts.activeTabNativeIds) pushCand(nid)
     }
-    pushCand(opts.focusedHint.orcaSessionId)
+    pushCand(hint.orcaSessionId)
 
     const rawFocusedAgent =
-      asNonEmptyString(opts.focusedHint.agent) ??
-      (opts.focusedHint.terminalId && opts.terminalRawProviderMap
-        ? asNonEmptyString(opts.terminalRawProviderMap.get(opts.focusedHint.terminalId))
+      asNonEmptyString(hint.agent) ??
+      (hint.terminalId && opts.terminalRawProviderMap
+        ? asNonEmptyString(opts.terminalRawProviderMap.get(hint.terminalId))
         : null) ??
       (sameActiveTab ? asNonEmptyString(opts.activeTabProvider) : null)
     const focusedAgent = resolveFocusedAgentInfo(rawFocusedAgent)
@@ -410,8 +420,8 @@ export function pickActiveSession(
     }
 
     const termProvider =
-      opts.focusedHint.terminalId && opts.terminalProviderMap
-        ? opts.terminalProviderMap.get(opts.focusedHint.terminalId) ?? null
+      hint.terminalId && opts.terminalProviderMap
+        ? opts.terminalProviderMap.get(hint.terminalId) ?? null
         : null
     const reconciledHint = resolveKnownProviders(candidateIds)
     const explicitOrTermSource =
@@ -428,14 +438,20 @@ export function pickActiveSession(
       explicitOrTermSource ?? (reconciledHint !== 'ambiguous' ? reconciledHint : null)
 
     const matched = findByCandidateIds(sessions, candidateIds, hintSource)
-    if (matched) return { session: matched, followMode: 'focused-session', focusedAgent }
+    if (matched) {
+      return {
+        session: matched,
+        followMode: isInferred && matched.running ? 'workspace-active' : 'focused-session',
+        focusedAgent
+      }
+    }
 
     // If the user is explicitly focused on an Orca chat tab (or a known-provider session/terminal
     // with an explicit session ID) that has no recorded turns yet, show Empty/New Chat instead of
     // borrowing a sibling tab or another agent's session.
     if (
-      (opts.focusedHint.surface === 'chat' &&
-        (opts.focusedHint.orcaSessionId || opts.focusedHint.providerSessionId)) ||
+      (hint.surface === 'chat' &&
+        (hint.orcaSessionId || hint.providerSessionId)) ||
       (hintSource !== null && candidateIds.length > 0)
     ) {
       return { session: null, followMode: 'empty-chat', focusedAgent }
@@ -455,6 +471,13 @@ export function pickActiveSession(
       }
       return { session: null, followMode: 'empty-chat', focusedAgent }
     }
+    return null
+  }
+
+  // 1. Official focused-session hint (PR #56974 / #44955 / #32012)
+  if (opts.focusedHint) {
+    const res = evaluateHint(opts.focusedHint, true)
+    if (res) return res
   }
 
   // 2. Active structured chat tab in the focused workspace (strict per-tab tracking):
@@ -485,6 +508,12 @@ export function pickActiveSession(
       }
     }
     return { session: null, followMode: 'empty-chat', focusedAgent: tabAgent }
+  }
+
+  // 2.5. Inferred active/sole agent terminal when Orca omits `activeTerminalId` and no chat tab is active.
+  if (opts.inferredTerminalHint) {
+    const res = evaluateHint(opts.inferredTerminalHint, false, true)
+    if (res) return res
   }
 
   // 3. Exact session mapped to this workspaceId in Orca's agent-session-domain.db (e.g. terminal tab or legacy Orca)

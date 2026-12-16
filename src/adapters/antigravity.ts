@@ -176,9 +176,9 @@ function extractWorkspaceFromText(text: string): string | undefined {
 }
 
 const INTERNAL_ORCA_HELPER_PROMPT_RES = [
-  /^Generate a short git branch name that summarizes\b/i,
-  /^Name this chat from the user's first request\./i,
-  /^Clean up text someone dictated by voice\./i
+  /^Generate a short git branch name that summarizes the coding task described below\.\r?\nOutput ONLY the branch name on a single line, nothing else\.(?:\r?\n|$)/i,
+  /^Name this chat from the user's first request\.(?:\r?\n|$)/i,
+  /^Clean up text someone dictated by voice\.(?:\r?\n|$)/i
 ]
 
 function isInternalOrcaHelperPrompt(raw: string): boolean {

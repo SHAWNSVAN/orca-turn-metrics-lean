@@ -1938,12 +1938,18 @@ export function buildSessionMetrics(params: {
     for (const [tidx, target] of turnPrimaryKey.entries()) {
       const b = upsertBucket(target.date, target.model)
       const grp = byTurn.get(tidx) || []
-      let stepTurns = 1
+      let explicitTurns: number | null = null
       for (const s of grp) {
-        if (typeof s.representedTurns === 'number' && Number.isFinite(s.representedTurns) && s.representedTurns > stepTurns) {
-          stepTurns = Math.round(s.representedTurns)
+        if (
+          typeof s.representedTurns === 'number' &&
+          Number.isFinite(s.representedTurns) &&
+          s.representedTurns >= 0
+        ) {
+          const rounded = Math.round(s.representedTurns)
+          explicitTurns = explicitTurns === null ? rounded : Math.max(explicitTurns, rounded)
         }
       }
+      const stepTurns = explicitTurns !== null ? explicitTurns : 1
       b.turns += stepTurns
       const timing = turnTimingByIndex.get(tidx)
       if (timing) {

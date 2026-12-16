@@ -309,7 +309,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       for (const [mKey, u] of shutdownByModel.entries()) {
         idx++
         steps.push({
-          turnIndex: idx,
+          turnIndex: 1,
           startedAt: firstEventTs || endTs,
           endedAt: endTs,
           model: mKey,

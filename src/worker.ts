@@ -647,6 +647,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   ): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
     focusedHint: FocusedSessionHint | null
+    inferredTerminalHint: FocusedSessionHint | null
     workingPrefixes: ScopedPrefixBucket
     runtimeSessionPrefixes: ScopedPrefixBucket
     workspaceSessionPrefixes: ScopedPrefixBucket
@@ -659,6 +660,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   }> => {
     let focusedWorkspace: MetricsStatePayload['focusedWorkspace'] = null
     let focusedHint: FocusedSessionHint | null = null
+    let ctxTerminals: Array<{
+      id: string
+      title?: string
+      agent?: string
+      sessionId?: string
+      active?: boolean
+    }> = []
     const workingPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const runtimeSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const workspaceSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
@@ -703,6 +711,23 @@ export default function activate(orca: OrcaWorkerApi): void {
           id: ctx.workspaceId,
           name: ctx.displayName,
           branch: ctx.branch
+        }
+        if (Array.isArray((ctx as any).terminals)) {
+          ctxTerminals = ((ctx as any).terminals as unknown[])
+            .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+            .map((t) => ({
+              id: typeof t.id === 'string' ? t.id.trim() : '',
+              title: typeof t.title === 'string' ? t.title.trim() : undefined,
+              agent:
+                typeof t.agent === 'string'
+                  ? t.agent.trim()
+                  : typeof t.provider === 'string'
+                    ? t.provider.trim()
+                    : undefined,
+              sessionId: typeof t.sessionId === 'string' ? t.sessionId.trim() : undefined,
+              active: Boolean(t.active || t.focused || t.isActive || t.isFocused)
+            }))
+            .filter((t) => Boolean(t.id))
         }
         focusedHint = extractFocusedSessionHint(ctx)
         if (!focusedHint && ctx.workspaceId && ctx.workspaceId === lastEventWorkspaceId) {
@@ -897,9 +922,90 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    // When Orca omits `activeTerminalId` / `activeAgent` in `workspace.readContext` (e.g. Orca 1.4.311
+    // supplies `terminals` without `activeTerminalId`), infer the active/sole agent terminal cleanly
+    // from `ctx.terminals` + `agents.list` so a focused `dsh` or `cursor` terminal never falls back
+    // by `cwd` to an unrelated agent's session.
+    let inferredTerminalHint: FocusedSessionHint | null = null
+    if (!focusedHint) {
+      const ctxTermById = new Map(ctxTerminals.map((t) => [t.id, t]))
+      const rawAgentByTermId = new Map<string, (typeof rawAgents)[number]>()
+      for (const a of rawAgents) {
+        if (a.terminalId) rawAgentByTermId.set(a.terminalId, a)
+      }
+
+      const explicitActiveTerm = ctxTerminals.find((t) => t.active)
+      if (explicitActiveTerm) {
+        const matchedAgent = rawAgentByTermId.get(explicitActiveTerm.id)
+        const agStr = explicitActiveTerm.agent || matchedAgent?.rawAgent || matchedAgent?.source || null
+        const sid = explicitActiveTerm.sessionId || matchedAgent?.sessionId || null
+        if (agStr || sid) {
+          inferredTerminalHint = {
+            surface: 'terminal',
+            terminalId: explicitActiveTerm.id,
+            providerSessionId: sid,
+            agent: agStr
+          }
+        }
+      }
+
+      if (!inferredTerminalHint) {
+        // Scope to terminals present in `ctx.terminals` when both feeds overlap, else use workspace `rawAgents`.
+        const scopedAgents =
+          ctxTermById.size > 0 && rawAgents.some((a) => a.terminalId && ctxTermById.has(a.terminalId))
+            ? rawAgents.filter((a) => a.terminalId && ctxTermById.has(a.terminalId))
+            : rawAgents
+
+        const workingAgents = scopedAgents.filter((a) => a.state === 'working')
+        const pickConsistentAgent = (
+          list: typeof rawAgents
+        ): (typeof rawAgents)[number] | null => {
+          if (!list.length) return null
+          if (list.length === 1 && (list[0].rawAgent || list[0].source || list[0].terminalId)) {
+            return list[0]
+          }
+          const tagged = list.filter((a) => Boolean(a.rawAgent || a.source))
+          if (tagged.length === list.length) {
+            const keys = new Set(tagged.map((a) => (a.source || a.rawAgent || '').toLowerCase()))
+            if (keys.size === 1) {
+              return {
+                rawAgent: tagged[0].rawAgent,
+                source: tagged[0].source,
+                state: tagged[0].state
+              }
+            }
+          }
+          return null
+        }
+
+        const chosen =
+          pickConsistentAgent(workingAgents) ??
+          (scopedAgents.length === 1 && (scopedAgents[0].rawAgent || scopedAgents[0].source)
+            ? scopedAgents[0]
+            : null)
+
+        if (chosen && (chosen.rawAgent || chosen.source)) {
+          inferredTerminalHint = {
+            surface: 'terminal',
+            terminalId: chosen.terminalId ?? null,
+            providerSessionId: chosen.sessionId ?? null,
+            agent: chosen.rawAgent || chosen.source || null
+          }
+        } else if (ctxTerminals.length === 1 && (ctxTerminals[0].agent || ctxTerminals[0].sessionId)) {
+          inferredTerminalHint = {
+            surface: 'terminal',
+            terminalId: ctxTerminals[0].id,
+            providerSessionId: ctxTerminals[0].sessionId ?? null,
+            agent: ctxTerminals[0].agent ?? null
+          }
+        }
+      }
+    }
+
     return {
       focusedWorkspace,
       focusedHint,
+      inferredTerminalHint,
       workingPrefixes,
       runtimeSessionPrefixes,
       workspaceSessionPrefixes,
@@ -1100,6 +1206,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const {
           focusedWorkspace,
           focusedHint,
+          inferredTerminalHint,
           workingPrefixes,
           runtimeSessionPrefixes,
           workspaceSessionPrefixes,
@@ -1118,9 +1225,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? lastEventSessionByWorkspace.get(focusedWorkspace.id) || null
           : null
         const lastEventSessionId = lastEventEntry?.sessionId || null
+        const effectivePriorityHint =
+          focusedHint ?? (!domainMatch.activeTabOrcaSessionId ? inferredTerminalHint : null)
         const priorityLookup = buildPriorityLookupSpec({
           pinnedKey,
-          focusedHint,
+          focusedHint: effectivePriorityHint,
           terminalSessionMap,
           terminalProviderMap,
           knownProviderByVariant,
@@ -1171,6 +1280,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           activeTabNativeIds: domainMatch.activeTabNativeIds,
           activeTabProvider: domainMatch.activeTabProvider,
           focusedHint,
+          inferredTerminalHint,
           terminalSessionMap,
           terminalProviderMap,
           terminalRawProviderMap,

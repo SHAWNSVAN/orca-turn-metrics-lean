@@ -113,15 +113,35 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
     (typeof stateDoc.title === 'string' && stateDoc.title.trim()) ||
     (typeof stateDoc.lastPrompt === 'string' && stateDoc.lastPrompt.trim()) ||
     ''
-  const title = extractCleanSessionTitle(titleRaw) || ''
+  let title = extractCleanSessionTitle(titleRaw) || ''
   let model = normalizeModelName(typeof stateDoc.model === 'string' ? stateDoc.model : '')
   let turnCount = 0
+  let sawTurnPrompt = false
+  const seenPromptIds = new Set<string>()
   let lastEventTs = Math.max(
     parseTimestampAny(stateDoc.updatedAt),
     parseTimestampAny(stateDoc.createdAt)
   )
   let prevTs = parseTimestampAny(stateDoc.createdAt)
   const steps: RawStep[] = []
+
+  const isInjectedSystemReminderContent = (content: unknown): boolean => {
+    if (typeof content === 'string') {
+      const s = content.trim()
+      return !s || /^<system-reminder\b/i.test(s)
+    }
+    if (!Array.isArray(content)) return false
+    const texts: string[] = []
+    for (const part of content) {
+      if (typeof part === 'string' && part.trim()) texts.push(part.trim())
+      else if (part && typeof part === 'object') {
+        const rec = part as Record<string, unknown>
+        if (typeof rec.text === 'string' && rec.text.trim()) texts.push(rec.text.trim())
+      }
+    }
+    if (!texts.length) return false
+    return texts.every((t) => /^<system-reminder\b/i.test(t))
+  }
 
   if (wireSt && wireSt.isFile() && wireSt.size > 0) {
     try {
@@ -144,10 +164,43 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
           if (m) model = m
           continue
         }
+        if (row.type === 'turn.prompt') {
+          const origin =
+            row.origin && typeof row.origin === 'object'
+              ? (row.origin as Record<string, unknown>)
+              : undefined
+          const originKind = typeof origin?.kind === 'string' ? origin.kind.toLowerCase() : ''
+          if (originKind === 'injection' || originKind === 'system') continue
+          if (isInjectedSystemReminderContent(row.input)) continue
+          sawTurnPrompt = true
+          if (typeof row.promptId === 'string' && row.promptId.trim()) {
+            seenPromptIds.add(row.promptId.trim())
+          }
+          turnCount++
+          if (!title) {
+            const cleaned = extractCleanTitleFromParts(row.input)
+            if (cleaned) title = cleaned
+          }
+          if (ts > 0) prevTs = ts
+          continue
+        }
         if (row.type === 'context.append_message') {
           const msg = row.message as Record<string, unknown> | undefined
           if (msg?.role === 'user') {
+            const origin =
+              msg.origin && typeof msg.origin === 'object'
+                ? (msg.origin as Record<string, unknown>)
+                : undefined
+            const originKind = typeof origin?.kind === 'string' ? origin.kind.toLowerCase() : ''
+            if (originKind === 'injection' || originKind === 'system') continue
+            if (isInjectedSystemReminderContent(msg.content)) continue
+            const msgId = typeof msg.id === 'string' ? msg.id.trim() : ''
+            if (sawTurnPrompt || (msgId && seenPromptIds.has(msgId))) continue
             turnCount++
+            if (!title) {
+              const cleaned = extractCleanTitleFromParts(msg.content)
+              if (cleaned) title = cleaned
+            }
             if (ts > 0) prevTs = ts
           }
           continue

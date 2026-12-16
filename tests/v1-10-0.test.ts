@@ -48,6 +48,7 @@ import {
   pickActiveSession,
   resolveFocusedAgentInfo
 } from '../src/selection.ts'
+import activate, { deactivate } from '../src/worker.ts'
 
 const req = createRequire(import.meta.url)
 const CJK_RE = /[\u4e00-\u9fff]/
@@ -884,5 +885,438 @@ test('v1.10.0 manifest, 47-agent registry, panel SOURCE_LABELS parity, EN/ZH zer
       assert.doesNotMatch(bar, CJK_RE)
       assert.doesNotMatch(tip, CJK_RE)
     }
+  }
+})
+
+test('v1.10.0 review regression #1: Orca 1.4.311 workspace.readContext omitting activeTerminalId never falls back by cwd to Antigravity when sole working terminal is dsh or cursor', async () => {
+  clearAntigravityCache()
+  clearDshCache()
+  const tmpHome = makeTempDir('tm-v110-notermid-')
+  const wsPath = path.join(tmpHome, 'workspaces', 'wrasse')
+  fs.mkdirSync(wsPath, { recursive: true })
+
+  const now = Date.now()
+  // Seed an existing 66M-token Antigravity session in the exact same cwd
+  const agyDir = path.join(
+    tmpHome,
+    '.gemini',
+    'antigravity-cli',
+    'brain',
+    'agy-big-66m-session',
+    '.system_generated',
+    'logs'
+  )
+  fs.mkdirSync(agyDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(agyDir, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 60_000).toISOString(),
+        content: `<USER_REQUEST>\nAudit architecture\n</USER_REQUEST>\nCommand Working Directory: ${wsPath}`
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'MODEL_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 157_348,
+        cache_read_tokens: 65_000_000,
+        output_tokens: 1_000_000,
+        created_at: new Date(now - 50_000).toISOString()
+      })
+    ].join('\n')
+  )
+
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevAppData = process.env.APPDATA
+  process.env.HOME = tmpHome
+  process.env.USERPROFILE = tmpHome
+  process.env.APPDATA = path.join(tmpHome, 'AppData', 'Roaming')
+
+  let mockAgentType: 'dsh' | 'cursor' = 'dsh'
+  const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+  try {
+    activate({
+      log: () => undefined,
+      settings: {
+        get: async () => ({
+          language: 'en',
+          enableAntigravity: true,
+          enableDsh: true,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: false,
+          enableHermes: false,
+          enableZcode: false,
+          enableCopilot: false,
+          enableOmp: false,
+          enablePrimeAgent: false,
+          enableOpenClaw: false,
+          enableQoder: false,
+          enableKimi: false,
+          enableMuse: false,
+          enableDevin: false,
+          enableJcode: false,
+          enableDroid: false,
+          enableQwenCode: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      storage: {
+        get: async () => undefined,
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: (input?: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        },
+        post: () => undefined
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: {
+        has: (m: string) =>
+          m === 'workspace.readContext' ||
+          m === 'workspace.list' ||
+          m === 'agents.list' ||
+          m === 'statusBar.update',
+        call: async (m: string) => {
+          if (m === 'workspace.readContext') {
+            // Orca 1.4.311 shape: supplies `terminals` WITHOUT `activeTerminalId` or `activeAgent`!
+            return {
+              workspaceId: 'ws-wrasse',
+              displayName: 'wrasse',
+              branch: 'main',
+              terminals: [{ id: 'term-sole-1', title: mockAgentType }]
+            }
+          }
+          if (m === 'workspace.list') {
+            return { workspaces: [{ id: 'ws-wrasse', name: 'wrasse', path: wsPath }] }
+          }
+          if (m === 'agents.list') {
+            return {
+              agents: [
+                {
+                  terminalId: 'term-sole-1',
+                  workspaceId: 'ws-wrasse',
+                  agent: mockAgentType,
+                  state: 'working'
+                  // No native sessionId yet!
+                }
+              ]
+            }
+          }
+          return undefined
+        }
+      }
+    } as any)
+
+    const refresh = rpcHandlers.get('refresh')!
+
+    // Case A: Sole working terminal is `dsh` with no DSH session yet -> empty-chat, NEVER 66M AGY!
+    mockAgentType = 'dsh'
+    const stateDshEmpty = (await refresh()) as any
+    assert.equal(stateDshEmpty.active, null, 'must NOT hijack with Antigravity from same cwd')
+    assert.equal(stateDshEmpty.followMode, 'empty-chat')
+    assert.equal(stateDshEmpty.focusedAgent?.source, 'dsh')
+
+    // Case B: Sole working terminal is `cursor` (no local metrics) -> unsupported-agent, NEVER 66M AGY!
+    mockAgentType = 'cursor'
+    const stateCursor = (await refresh()) as any
+    assert.equal(stateCursor.active, null, 'cursor must NOT hijack with Antigravity from same cwd')
+    assert.equal(stateCursor.followMode, 'unsupported-agent')
+    assert.equal(stateCursor.focusedAgent?.id, 'cursor')
+    assert.equal(stateCursor.focusedAgent?.hasLocalMetrics, false)
+
+    // Case C: Once a DSH session IS written in that cwd, switching back to `dsh` picks DSH (not AGY)!
+    const dshDir = path.join(tmpHome, '.dsh', 'sessions', '--wrasse--', 'dsh-live-001')
+    fs.mkdirSync(dshDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(dshDir, 'session.jsonl'),
+      [
+        JSON.stringify({ type: 'session', version: 4, id: 'dsh-live-001', createdAt: now - 5000, cwd: wsPath, delegationDepth: 0 }),
+        JSON.stringify({ type: 'turn/start', time: now - 4000, data: { turn: 1 } }),
+        JSON.stringify({
+          type: 'assistant/message',
+          time: now - 2000,
+          data: {
+            turn: 1,
+            step: 1,
+            message: { source: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+            usage: { inputTokens: 800, outputTokens: 120, cacheReadTokens: 4000, cacheWriteTokens: 0, totalTokens: 4920 }
+          }
+        })
+      ].join('\n')
+    )
+    clearDshCache()
+    mockAgentType = 'dsh'
+    const stateDshLive = (await refresh()) as any
+    assert.equal(stateDshLive.active?.source, 'dsh')
+    assert.equal(stateDshLive.active?.sessionId, 'dsh-live-001')
+  } finally {
+    deactivate()
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = prevUserProfile
+    if (prevAppData === undefined) delete process.env.APPDATA
+    else process.env.APPDATA = prevAppData
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 review regression #2: Kimi adapter ignores injected <system-reminder> messages and avoids double-counting turn.prompt', () => {
+  clearExtraAgentsCache()
+  const tmpHome = makeTempDir('tm-v110-kimi-rem-')
+  try {
+    const now = Date.now()
+    const kimiRoot = path.join(tmpHome, '.kimi-code', 'sessions')
+    const sessDir = path.join(kimiRoot, 'wd_ws', 'session_5926cbe7-31c9-4b0d-afd6-43d1e0e12650')
+    fs.mkdirSync(path.join(sessDir, 'agents', 'main'), { recursive: true })
+    fs.writeFileSync(
+      path.join(sessDir, 'state.json'),
+      JSON.stringify({
+        title: '研读一下里面的论文',
+        createdAt: now - 60_000,
+        updatedAt: now - 10_000,
+        agents: { main: { type: 'main', parentAgentId: null } }
+      })
+    )
+    const wireLines = [
+      // 1 real user turn (`turn.prompt` + mirrored `context.append_message`)
+      JSON.stringify({
+        type: 'turn.prompt',
+        agentId: 'main',
+        promptId: 'msg_real_1',
+        turnId: 0,
+        input: [{ type: 'text', text: '研读一下里面的论文' }],
+        origin: { kind: 'user' },
+        time: now - 55_000
+      }),
+      JSON.stringify({
+        type: 'context.append_message',
+        agentId: 'main',
+        message: {
+          role: 'user',
+          id: 'msg_real_1',
+          content: [{ type: 'text', text: '研读一下里面的论文' }],
+          origin: { kind: 'user' }
+        },
+        time: now - 55_000
+      }),
+      // 5 injected system reminders (exact Kimi schema!)
+      JSON.stringify({
+        type: 'context.append_message',
+        agentId: 'main',
+        message: {
+          role: 'user',
+          content: [{ type: 'text', text: "<system-reminder>\nToday's date is 2026-09-24.\n</system-reminder>" }],
+          origin: { kind: 'injection', variant: 'date_change' }
+        },
+        time: now - 54_900
+      }),
+      ...Array.from({ length: 4 }, (_, i) =>
+        JSON.stringify({
+          type: 'context.append_message',
+          agentId: 'main',
+          message: {
+            role: 'user',
+            content: [{ type: 'text', text: `<system-reminder>\nPlugin "p${i}" was installed.\n</system-reminder>` }],
+            origin: { kind: 'injection', variant: 'plugin_change' }
+          },
+          time: now - 40_000 + i * 1000
+        })
+      ),
+      // 2 model usage calls within that single turn
+      JSON.stringify({
+        type: 'usage.record',
+        agentId: 'main',
+        model: 'deepseek-v4.1-flash',
+        usageScope: 'turn',
+        usage: { inputOther: 30000, output: 200, inputCacheRead: 0, inputCacheCreation: 0 },
+        time: now - 50_000
+      }),
+      JSON.stringify({
+        type: 'usage.record',
+        agentId: 'main',
+        model: 'deepseek-v4.1-flash',
+        usageScope: 'turn',
+        usage: { inputOther: 5000, output: 800, inputCacheRead: 30000, inputCacheCreation: 0 },
+        time: now - 45_000
+      })
+    ]
+    fs.writeFileSync(path.join(sessDir, 'agents', 'main', 'wire.jsonl'), wireLines.join('\n'))
+
+    const sessions = scanKimiSessions(tmpHome, 10)
+    assert.equal(sessions.length, 1)
+    assert.equal(sessions[0].turnCount, 1, 'Live turnCount must be 1 (not 6)')
+    assert.equal(sessions[0].turns.length, 1)
+
+    const hist = buildUsageHistory(sessions, '365d', now)
+    assert.equal(hist.turnCount, 1, 'History turnCount must be 1')
+    assert.equal(hist.models[0]?.turnCount, 1)
+    assert.equal(hist.projects[0]?.turnCount, 1)
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 review regression #3: Copilot multi-model same-day shutdown reconciles identical turn counts across Live, History & CSV', () => {
+  clearCopilotCache()
+  const tmpHome = makeTempDir('tm-v110-copilot-turns-')
+  try {
+    const now = Date.now()
+    const t0 = new Date(now - 20_000).toISOString()
+    const t1 = new Date(now - 10_000).toISOString()
+    const t2 = new Date(now - 5_000).toISOString()
+
+    // Scenario A: 2 user messages + 2 same-day models in session.shutdown -> MUST be 2 Live = 2 History = 2 CSV
+    const dirA = path.join(tmpHome, '.copilot', 'session-state', 'cpl-2turns-2models')
+    fs.mkdirSync(dirA, { recursive: true })
+    fs.writeFileSync(
+      path.join(dirA, 'events.jsonl'),
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: t0,
+          data: { sessionId: 'cpl-2turns-2models', startTime: t0, selectedModel: 'gpt-5.3-codex', context: { cwd: '/proj/cpl-a' } }
+        }),
+        JSON.stringify({ type: 'user.message', timestamp: t0, data: { content: 'First question' } }),
+        JSON.stringify({ type: 'user.message', timestamp: t1, data: { content: 'Second question' } }),
+        JSON.stringify({
+          type: 'session.shutdown',
+          timestamp: t2,
+          data: {
+            currentModel: 'claude-sonnet-4-5',
+            accountingSnapshot: { v: 1 },
+            modelMetrics: {
+              'gpt-5.3-codex': { usage: { inputTokens: 10000, outputTokens: 200, cacheReadTokens: 4000, cacheWriteTokens: 0, reasoningTokens: 50 } },
+              'claude-sonnet-4-5': { usage: { inputTokens: 8000, outputTokens: 300, cacheReadTokens: 2000, cacheWriteTokens: 0, reasoningTokens: 0 } }
+            }
+          }
+        })
+      ].join('\n')
+    )
+
+    // Scenario B: 1 user message + 2 same-day models -> MUST be 1 Live = 1 History (never inflated to 2)
+    const dirB = path.join(tmpHome, '.copilot', 'session-state', 'cpl-1turn-2models')
+    fs.mkdirSync(dirB, { recursive: true })
+    fs.writeFileSync(
+      path.join(dirB, 'events.jsonl'),
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: t0,
+          data: { sessionId: 'cpl-1turn-2models', startTime: t0, selectedModel: 'gpt-5.3-codex', context: { cwd: '/proj/cpl-b' } }
+        }),
+        JSON.stringify({ type: 'user.message', timestamp: t0, data: { content: 'Single question' } }),
+        JSON.stringify({
+          type: 'session.shutdown',
+          timestamp: t2,
+          data: {
+            currentModel: 'claude-sonnet-4-5',
+            accountingSnapshot: { v: 1 },
+            modelMetrics: {
+              'gpt-5.3-codex': { usage: { inputTokens: 5000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } },
+              'claude-sonnet-4-5': { usage: { inputTokens: 3000, outputTokens: 150, cacheReadTokens: 0, cacheWriteTokens: 0 } }
+            }
+          }
+        })
+      ].join('\n')
+    )
+
+    const sessions = scanCopilotSessions(tmpHome, 10)
+    const sessA = sessions.find((s) => s.sessionId === 'cpl-2turns-2models')!
+    const sessB = sessions.find((s) => s.sessionId === 'cpl-1turn-2models')!
+    assert.ok(sessA && sessB)
+
+    // Scenario A assertions
+    assert.equal(sessA.turnCount, 2, 'Live turnCount must be 2')
+    const histA = buildUsageHistory([sessA], '365d', now)
+    assert.equal(histA.turnCount, 2, 'History overview turnCount must be 2')
+    assert.equal(histA.heatmapDays.reduce((acc, d) => acc + d.turns, 0), 2, 'Daily heatmap turns sum must be 2')
+    assert.equal(histA.models.reduce((acc, m) => acc + m.turnCount, 0), 2, 'Models turns sum must be 2')
+    assert.equal(histA.projects.reduce((acc, p) => acc + p.turnCount, 0), 2, 'Projects turns sum must be 2')
+    assert.equal(histA.totalTokens, 18500, 'Both models tokens preserved accurately')
+
+    // Scenario B assertions
+    assert.equal(sessB.turnCount, 1, 'Live turnCount for 1-turn 2-model shutdown must be 1')
+    const histB = buildUsageHistory([sessB], '365d', now)
+    assert.equal(histB.turnCount, 1, 'History turnCount for 1-turn 2-model shutdown must be 1')
+    assert.equal(histB.models.reduce((acc, m) => acc + m.turnCount, 0), 1)
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('v1.10.0 review regression #4: Antigravity branch-naming filter rejects exact Orca template but preserves real user prompts asking for a git branch name', () => {
+  clearAntigravityCache()
+  const tmpHome = makeTempDir('tm-v110-agy-narrow-')
+  try {
+    const nowIso = new Date().toISOString()
+
+    // 1. Exact Orca internal branch-naming helper template -> filtered (null)
+    const helperDir = path.join(tmpHome, 'brain', 'helper-1', '.system_generated', 'logs')
+    fs.mkdirSync(helperDir, { recursive: true })
+    const helperFile = path.join(helperDir, 'transcript.jsonl')
+    fs.writeFileSync(
+      helperFile,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: nowIso,
+          content:
+            '<USER_REQUEST>\nGenerate a short git branch name that summarizes the coding task described below.\nOutput ONLY the branch name on a single line, nothing else.\n\nUser request:\n你好\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'MODEL_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 150,
+          output_tokens: 10,
+          created_at: nowIso
+        })
+      ].join('\n')
+    )
+    assert.equal(parseAntigravityFile(helperFile, Date.now()), null)
+
+    // 2. Real single-turn user request starting with "Generate a short git branch name that summarizes..." -> MUST be kept!
+    const realUserDir = path.join(tmpHome, 'brain', 'real-user-1', '.system_generated', 'logs')
+    fs.mkdirSync(realUserDir, { recursive: true })
+    const realUserFile = path.join(realUserDir, 'transcript.jsonl')
+    fs.writeFileSync(
+      realUserFile,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: nowIso,
+          content:
+            '<USER_REQUEST>\nGenerate a short git branch name that summarizes my fix for missing invoice totals\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'MODEL_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 120,
+          output_tokens: 40,
+          created_at: nowIso
+        })
+      ].join('\n')
+    )
+    const parsedReal = parseAntigravityFile(realUserFile, Date.now())
+    assert.ok(parsedReal, 'Real user single-turn branch-name prompt must NOT be filtered')
+    assert.equal(parsedReal.totals.totalTokens, 160)
+    assert.equal(parsedReal.turnCount, 1)
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
   }
 })
