@@ -67,6 +67,16 @@ function renderDiag(next) {
     parts.push(`诊断：WSL ${w.distro || '?'} · 会话 ${w.sessionCount ?? 0} · 上次扫描 ${when}${w.readable === false ? ' · home 不可读' : ''}${nameDb}`)
   }
   parts.push(`本机会话 ${d.localSessionCount ?? 0}`)
+  const collectors = Array.isArray(d.remoteCollectors) ? d.remoteCollectors : []
+  for (const c of collectors) {
+    const name = String(c?.name || '?')
+    const when = c?.lastSuccessAt ? new Date(c.lastSuccessAt).toLocaleTimeString() : '未成功'
+    if (c?.error) {
+      parts.push(`采集器 ${name}：错误 ${String(c.error).slice(0, 160)} · 最近成功 ${when}`)
+    } else {
+      parts.push(`采集器 ${name}：正常 · 最近成功 ${when}`)
+    }
+  }
   if (d.branchNote) parts.push(d.branchNote)
   if (d.fallbackNote) parts.push(d.fallbackNote)
   el.hidden = false
@@ -75,6 +85,24 @@ function renderDiag(next) {
 
 let lastSeq = -1
 let state = null
+
+function sessionListHtml(next) {
+  const list = Array.isArray(next.sessions) ? next.sessions : []
+  if (!list.length) return ''
+  const items = list.map((s) => {
+    const selected = s.key === next.selectedKey || s.key === next.active?.key
+    const tags = []
+    if (s.remoteName) tags.push(`远端 ${s.remoteName}${s.remoteHost ? '@' + s.remoteHost : ''}`)
+    else if (s.originRoot) tags.push(s.originRoot)
+    if (s.running) tags.push('运行中')
+    if (s.inFocusedWorkspace === false) tags.push('非当前工作区')
+    const meta = [s.source || '', s.model || '模型未知', ...tags].filter(Boolean).join(' · ')
+    return `<button type="button" class="session-item${selected ? ' on' : ''}" data-key="${esc(s.key)}">` +
+      `<span class="session-name">${esc(s.title || s.sessionId || '未命名会话')}</span>` +
+      `<span class="session-meta">${esc(meta)}</span></button>`
+  }).join('')
+  return `<section class="card"><h2 class="card-title">会话列表</h2><div class="session-list">${items}</div></section>`
+}
 
 function render(next) {
   if (!next || typeof next !== 'object') return
@@ -85,6 +113,7 @@ function render(next) {
   state = next
   renderDiag(next)
   const a = next.active
+  const listHtml = sessionListHtml(next)
   $('liveBadge').hidden = !(a && (a.running || a.latestTurn?.live))
 
 
@@ -98,7 +127,7 @@ function render(next) {
 
   if (!a) {
     const fa = next.focusedAgent
-    $('groups').innerHTML = '<section class="card"><span class="muted">' +
+    $('groups').innerHTML = listHtml + '<section class="card"><span class="muted">' +
       (fa && !fa.hasLocalMetrics
         ? `${esc(fa.name)} 无本地用量日志（lean 版只读 pi / codex / hermes / opencode / mcode），不显示其他会话的数字。`
         : '当前没有可显示的会话（pi / codex / hermes / opencode / mcode）。') +
@@ -116,7 +145,7 @@ function render(next) {
 
   const sessionGroup = group('会话',
     `<div class="session-name">${esc(a.title || a.sessionId || '未命名会话')}</div>` +
-    `<div class="session-meta">${esc(a.source)} · ${esc(a.model || '模型未知')}${a.magpie?.served ? ' → ' + esc((a.magpie.provider ? a.magpie.provider + '/' : '') + a.magpie.served) : ''}${next.followMode === 'extra-root-fallback' ? ` · 非当前工作区（最近活跃${fmtAge(Math.max(a.updatedAt || 0, a.latestTurn?.endedAt || 0))}）` : ''}${a.originRoot ? ' · 来源 ' + esc(a.originRoot) : ''}</div>` +
+    `<div class="session-meta">${esc(a.source)} · ${esc(a.model || '模型未知')}${a.magpie?.served ? ' → ' + esc((a.magpie.provider ? a.magpie.provider + '/' : '') + a.magpie.served) : ''}${next.followMode === 'extra-root-fallback' ? ` · 非当前工作区（最近活跃${fmtAge(Math.max(a.updatedAt || 0, a.latestTurn?.endedAt || 0))}）` : ''}${a.remoteName ? ` · 远端 ${esc(a.remoteName)}${a.remoteHost ? '@' + esc(a.remoteHost) : ''}` : a.originRoot ? ' · 来源 ' + esc(a.originRoot) : ''}</div>` +
     metric('最后对话', fmtLastTurn(a.lastTurnAt || a.latestTurn?.endedAt || a.latestTurn?.startedAt || a.updatedAt)) +
     branchMetric)
 
@@ -144,7 +173,7 @@ function render(next) {
     metric('输出 / 思考', fmtTok(t.output)) +
     metric('思考占比', rp == null ? '未单独上报' : rp + '%'))
 
-  $('groups').innerHTML = sessionGroup + usageGroup + speedGroup + thinkGroup
+  $('groups').innerHTML = listHtml + sessionGroup + usageGroup + speedGroup + thinkGroup
 
 
   const turns = Array.isArray(a.turns) ? a.turns.slice(0, 15) : []
@@ -176,6 +205,16 @@ async function rpc(name, input) {
 }
 
 $('refreshBtn').addEventListener('click', () => void rpc('refresh'))
+const groupsEl = $('groups')
+if (groupsEl && typeof groupsEl.addEventListener === 'function') {
+  groupsEl.addEventListener('click', (event) => {
+    const target = event && event.target
+    const btn = target && typeof target.closest === 'function' ? target.closest('button[data-key]') : null
+    if (!btn) return
+    const key = btn.getAttribute('data-key')
+    if (key) void rpc('pinSession', { key })
+  })
+}
 
 if (window.orca?.plugin?.on) window.orca.plugin.on('metrics.updated', render)
 void rpc('getState')
