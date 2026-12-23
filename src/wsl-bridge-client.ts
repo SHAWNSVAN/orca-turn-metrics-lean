@@ -1,5 +1,4 @@
 import fs from 'node:fs'
-import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -65,6 +64,11 @@ export interface SystemProcessesResult {
   count: number
 }
 
+export interface ProcessTerminateResult {
+  pid: number
+  terminated: boolean
+}
+
 export interface BridgeEndpointInput {
   endpointPath?: string
 }
@@ -120,37 +124,28 @@ interface HttpAttempt {
   body: string
 }
 
-function postJson(endpoint: BridgeEndpoint, method: string, params: unknown, timeoutMs: number): Promise<HttpAttempt> {
-  const payload = JSON.stringify({ method, params })
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: endpoint.host,
-        port: endpoint.port,
-        path: '/rpc',
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'content-length': Buffer.byteLength(payload),
-          authorization: `Bearer ${endpoint.token}`
-        }
+async function postJson(endpoint: BridgeEndpoint, method: string, params: unknown, timeoutMs: number): Promise<HttpAttempt> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(`http://${endpoint.host}:${endpoint.port}/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${endpoint.token}`
       },
-      (res) => {
-        const chunks: Buffer[] = []
-        res.on('data', (chunk: Buffer) => chunks.push(chunk))
-        res.on('end', () => {
-          resolve({ statusCode: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') })
-        })
-        res.on('error', reject)
-      }
-    )
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new BridgeError('E_BRIDGE_TIMEOUT', `wsl-bridge request timed out after ${timeoutMs}ms`))
+      body: JSON.stringify({ method, params }),
+      signal: controller.signal
     })
-    req.on('error', reject)
-    req.write(payload)
-    req.end()
-  })
+    return { statusCode: response.status, body: await response.text() }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new BridgeError('E_BRIDGE_TIMEOUT', `wsl-bridge request timed out after ${timeoutMs}ms`)
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export interface CallBridgeOptions extends BridgeEndpointInput {
@@ -220,4 +215,8 @@ export function getWorkspaceBranch(path: string, options?: CallBridgeOptions): P
 
 export function listSystemProcesses(params: { limit?: number } = {}, options?: CallBridgeOptions): Promise<SystemProcessesResult> {
   return callBridge<SystemProcessesResult>('system.processes.list', params, options)
+}
+
+export function terminateProcess(pid: number, options?: CallBridgeOptions): Promise<ProcessTerminateResult> {
+  return callBridge<ProcessTerminateResult>('system.processes.terminate', { pid }, options)
 }
