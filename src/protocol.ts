@@ -395,6 +395,11 @@ export interface PluginConfig {
   dshSessionsPath?: string
   zcodeDbPath?: string
   enabledSources: Partial<Record<AgentSource, boolean>>
+  remoteServerEnabled: boolean
+  remoteServerName: string
+  remoteServerBind: string
+  remoteServerPort: number
+  remoteServerToken: string
 }
 
 export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning'
@@ -411,8 +416,18 @@ export interface BridgeDiagnostics {
   error?: string
 }
 
+export interface RemoteServerDiagnostics {
+  enabled: boolean
+  running: boolean
+  host?: string
+  port?: number
+  url?: string
+  error?: string
+}
+
 export interface DiagnosticsInfo {
   wsl?: BridgeDiagnostics
+  remoteServer?: RemoteServerDiagnostics
   localSessionCount: number
   fallbackNote?: string
   /** Why the focused workspace's branch is unknown, when applicable. */
