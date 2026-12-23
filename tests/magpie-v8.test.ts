@@ -56,13 +56,12 @@ test('miss attribution: fallback retries and backend switch flagged', () => {
   assert.match(lookupMagpieAttribution(['sess-2'], [dir2])?.note || '', /兜底重试，miss 归因于重试/)
 })
 
-test('no magpie log: payload unchanged, dirs auto from home + extra roots', () => {
+test('no magpie log: payload unchanged, dirs auto from home or explicit override', () => {
   const s = session({})
   enrichSessionsWithMagpie([s], ['/nonexistent/magpie/routing'])
   assert.equal(s.magpie, undefined)
-  assert.deepEqual(magpieRoutingDirs('/home/u', ['/wsl/home/u']), [
-    path.join('/home/u', '.config', 'magpie', 'routing'),
-    path.join('/wsl/home/u', '.config', 'magpie', 'routing')
+  assert.deepEqual(magpieRoutingDirs('/home/u'), [
+    path.join('/home/u', '.config', 'magpie', 'routing')
   ])
-  assert.deepEqual(magpieRoutingDirs('/home/u', [], '/custom/routing'), ['/custom/routing'])
+  assert.deepEqual(magpieRoutingDirs('/home/u', '/custom/routing'), ['/custom/routing'])
 })

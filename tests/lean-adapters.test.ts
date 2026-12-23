@@ -117,37 +117,3 @@ test('parses mcode messages.jsonl usage', () => {
   })
 })
 
-test('extraHomeRoots: sessions scanned from an extra root (WSL home), missing root skipped', async () => {
-  const { collectAllSessions, parseExtraHomeRoots } = await import('../src/adapters/index.ts')
-  assert.deepEqual(parseExtraHomeRoots(' a, b;c\n d '), ['a', 'b', 'c', 'd'])
-  assert.deepEqual(parseExtraHomeRoots(undefined), [])
-  withTempDir((dir) => {
-    const localHome = path.join(dir, 'win-home')
-    const wslHome = path.join(dir, 'wsl-home')
-    const sessDir = path.join(wslHome, '.codex', 'sessions', '2026', '12', '16')
-    fs.mkdirSync(sessDir, { recursive: true })
-    fs.mkdirSync(localHome, { recursive: true })
-    const now = new Date().toISOString()
-    const lines = [
-      JSON.stringify({ type: 'session_meta', timestamp: now, payload: { id: 'aaaaaaaa-1111-2222-3333-444444444444', cwd: '/home/shawn/proj' } }),
-      JSON.stringify({ type: 'event_msg', timestamp: now, payload: { type: 'task_started' } }),
-      JSON.stringify({ type: 'turn_context', timestamp: now, payload: { model: 'gpt-5-codex', cwd: '/home/shawn/proj' } }),
-      JSON.stringify({ type: 'response_item', timestamp: now, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } }),
-      JSON.stringify({ type: 'event_msg', timestamp: now, payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 10000, cached_input_tokens: 9000, output_tokens: 100 }, total_token_usage: { total_tokens: 10100 } } } })
-    ]
-    fs.writeFileSync(path.join(sessDir, 'rollout-aaaaaaaa-1111-2222-3333-444444444444.jsonl'), lines.join('\n'), 'utf8')
-    const cfg: any = {
-      clickOpenMode: 'sidebar', defaultPanelTab: 'live', popoverAutoClose: true,
-      panelTheme: 'auto', language: 'zh', pollIntervalSec: 3,
-      extraHomeRoots: `${wslHome}, ${path.join(dir, 'does-not-exist')}`,
-      opencodeDbPath: '', piSessionsPath: '', hermesStatePath: '',
-      enabledSources: { codex: true, pi: true }
-    }
-    const sessions = collectAllSessions(cfg, localHome, 24)
-    const hit = sessions.find((s) => s.source === 'codex')
-    assert.ok(hit, 'codex session from extra root must be found')
-    assert.equal(hit.originRoot, wslHome)
-    assert.ok(hit.key.endsWith(`@${wslHome}`))
-    assert.equal(hit.totals.cachePct, 90)
-  })
-})

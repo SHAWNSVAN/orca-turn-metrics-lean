@@ -53,21 +53,18 @@ function renderDiag(next) {
   if (!el) return
   const d = next.diagnostics
   if (!d) { el.hidden = true; el.textContent = ''; return }
-  const roots = Array.isArray(d.extraHomeRoots) ? d.extraHomeRoots : []
+  const w = d.wsl
   const parts = []
-  if (!roots.length) {
-    parts.push('诊断：extraHomeRoots 未设置（WSL 日志不会被扫）。在插件设置里填 WSL home 的 UNC 路径，如 ' + String.fromCharCode(92,92) + 'wsl.localhost' + String.fromCharCode(92) + 'Ubuntu' + String.fromCharCode(92) + 'home' + String.fromCharCode(92) + '<user>')
+  if (!w) {
+    parts.push('诊断：WSL bridge 未连接')
+  } else if (w.error) {
+    parts.push(`诊断：WSL bridge 错误：${String(w.error).slice(0, 160)}`)
   } else {
-    for (const r of (Array.isArray(d.roots) ? d.roots : [])) {
-      const when = r.lastScanAt ? new Date(r.lastScanAt).toLocaleTimeString() : '未扫'
-      const nameDb = r.nameDbReadable === false
-        ? ` · 会话名库不可读${r.nameCount ? `（保留 ${r.nameCount} 个名字）` : ''}`
-        : typeof r.nameCount === 'number' ? ` · 会话名库 ${r.nameCount} 个名字` : ''
-      const nameDbErr = r.nameDbReadable === false && r.nameDbError
-        ? ` · 原因 ${String(r.nameDbError).slice(0, 120)}`
-        : ''
-      parts.push(`诊断：额外根 ${r.root} · 会话 ${r.sessionCount} · 上次扫描 ${when}${r.readable === false ? ' · 路径不可读' : ''}${nameDb}${nameDbErr}`)
-    }
+    const when = w.lastScanAt ? new Date(w.lastScanAt).toLocaleTimeString() : '未扫'
+    const nameDb = w.nameDbReadable
+      ? ` · 会话名库 ${w.nameCount ?? 0} 个名字`
+      : ` · 会话名库不可读${w.nameDbError ? ` · 原因 ${String(w.nameDbError).slice(0, 120)}` : ''}`
+    parts.push(`诊断：WSL ${w.distro || '?'} · 会话 ${w.sessionCount ?? 0} · 上次扫描 ${when}${w.readable === false ? ' · home 不可读' : ''}${nameDb}`)
   }
   parts.push(`本机会话 ${d.localSessionCount ?? 0}`)
   if (d.branchNote) parts.push(d.branchNote)

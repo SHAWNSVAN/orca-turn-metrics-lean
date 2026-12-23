@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
-import { collectAllSessions, getExtraRootScanStats, invalidateExtraRootCache, parseExtraHomeRoots } from './adapters/index.ts'
+import { listAgentSessions, getWorkspaceBranch } from './wsl-bridge-client.ts'
+import { collectAllSessions } from './adapters/index.ts'
 import { enrichSessionsWithMagpie, magpieRoutingDirs } from './magpie.ts'
 import {
   defaultHomeDir,
@@ -11,8 +12,6 @@ import {
 } from './adapters/common.ts'
 import {
   applyHostSessionTitles,
-  invalidateExtraRootNameCache,
-  loadExtraRootSessionNames,
   loadOrcaDomainIndex,
   mergeSessionNames,
   normalizeNativeIdVariants,
@@ -112,6 +111,26 @@ export function computePollDelayMs(
   return baseMs
 }
 
+function toBridgePosixPath(input: string): string | null {
+  const raw = String(input || '').trim()
+  if (!raw) return null
+  if (raw.startsWith('/')) return raw
+  const unc = /^[\\/]{2,}(?:wsl\.localhost|wsl\$)[\\/][^\\/]+[\\/](.*)$/i.exec(raw)
+  if (unc) return '/' + unc[1].replace(/\\/g, '/').replace(/^\/+/, '')
+  return null
+}
+
+interface BridgeSessionsResult {
+  distro: string
+  readable: boolean
+  scannedAt: number
+  sessions: SessionMetrics[]
+  names?: Record<string, { name: string; source?: string }>
+  diagnostics: {
+    nameDb: { readable: boolean; nameCount: number; error?: string }
+  }
+}
+
 function defaultConfig(): PluginConfig {
   return {
     clickOpenMode: 'sidebar',
@@ -120,7 +139,6 @@ function defaultConfig(): PluginConfig {
     panelTheme: 'auto',
     language: 'zh',
     pollIntervalSec: 3,
-    extraHomeRoots: '',
     enableMagpieAttribution: true,
     magpieRoutingDir: '',
     opencodeDbPath: '',
@@ -153,8 +171,6 @@ function getConfigSettingValue(cfg: PluginConfig, key: string): unknown {
       return cfg.language
     case 'pollIntervalSec':
       return cfg.pollIntervalSec
-    case 'extraHomeRoots':
-      return cfg.extraHomeRoots
     case 'enableMagpieAttribution':
       return cfg.enableMagpieAttribution
     case 'magpieRoutingDir':
@@ -183,9 +199,6 @@ function applySettingKeyToConfig(cfg: PluginConfig, key: string, value: unknown)
       break
     case 'pollIntervalSec':
       cfg.pollIntervalSec = normalizePollSec(value)
-      break
-    case 'extraHomeRoots':
-      cfg.extraHomeRoots = typeof value === 'string' ? value : ''
       break
     case 'enableMagpieAttribution':
       cfg.enableMagpieAttribution = value !== false
@@ -294,11 +307,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         panelTheme: normalizeTheme(s.panelTheme),
         language: normalizeLanguage(s.language),
         pollIntervalSec: normalizePollSec(s.pollIntervalSec),
-        extraHomeRoots: Array.isArray(s.extraHomeRoots)
-          ? s.extraHomeRoots.filter((x: unknown) => typeof x === 'string').join(',')
-          : typeof s.extraHomeRoots === 'string'
-            ? s.extraHomeRoots
-            : '',
         enableMagpieAttribution: s.enableMagpieAttribution !== false,
         magpieRoutingDir: typeof s.magpieRoutingDir === 'string' ? s.magpieRoutingDir : '',
         piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
@@ -1122,20 +1130,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const run = (async (): Promise<MetricsStatePayload> => {
       try {
         await Promise.all([initialSettingsReady, initialStorageReady])
-        // Hand-edited settings.json (e.g. extraHomeRoots written directly)
-        // may not fire onDidChange; re-read settings at most every 30s so
-        // edits apply without a plugin restart. Skipped during own writes.
+        // Hand-edited settings.json may not fire onDidChange; re-read settings
+        // at most every 30s so edits apply without a plugin restart. Skipped
+        // during own writes.
         if (pendingSettingWrites === 0 && Date.now() - lastSettingsSyncAt >= SETTINGS_RESYNC_MS) {
           await syncSettings()
         }
         const domainIndex = loadOrcaDomainIndex(homeDir)
-        const effectiveExtraRoots = parseExtraHomeRoots(config.extraHomeRoots)
-        // Renamed WSL chats keep their name in the WSL Orca DB, which the
-        // PC-local domain index never sees. Merge extra-root names under
-        // local ones (local wins collisions, names only — selection data
-        // from extra DBs is never merged). Throttled to 15s in the loader.
-        const extraNames = loadExtraRootSessionNames(effectiveExtraRoots)
-        const mergedNames = mergeSessionNames(domainIndex.nameByIdVariant, extraNames.names)
         const {
           focusedWorkspace,
           focusedHint,
@@ -1160,15 +1161,30 @@ export default function activate(orca: OrcaWorkerApi): void {
         // session's (防串台). No git spawn, no new polling interval.
         let branchNote: string | undefined
         if (focusedWorkspace) {
-          const extraRootsForBranch = effectiveExtraRoots
           const hostBranch =
             typeof focusedWorkspace.branch === 'string' ? focusedWorkspace.branch.trim() : ''
+          const focusedPath = String(focusedWorkspace.path || '')
+          const bridgePath = toBridgePosixPath(focusedPath)
           let lookup: BranchLookup
           if (hostBranch) {
             lookup = { branch: hostBranch, source: 'host' }
+          } else if (bridgePath) {
+            try {
+              const result = await getWorkspaceBranch(bridgePath)
+              lookup = {
+                branch: result.branch,
+                source: result.branch ? 'head' : null,
+                ...(result.note ? { note: result.note } : {})
+              }
+            } catch (error) {
+              lookup = {
+                branch: null,
+                source: null,
+                note: `WSL bridge 不可用：${error instanceof Error ? error.message : String(error)}`
+              }
+            }
           } else {
-            const cacheKey =
-              `${focusedWorkspace.id || ''}|${focusedWorkspace.path || ''}|${extraRootsForBranch.join('\n')}`
+            const cacheKey = `${focusedWorkspace.id || ''}|${focusedPath}`
             if (
               branchHeadCache &&
               branchHeadCache.key === cacheKey &&
@@ -1176,7 +1192,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             ) {
               lookup = branchHeadCache.lookup
             } else {
-              lookup = resolveFocusedBranch(focusedWorkspace, extraRootsForBranch)
+              lookup = resolveFocusedBranch(focusedWorkspace)
               branchHeadCache = { key: cacheKey, at: Date.now(), lookup }
             }
           }
@@ -1213,8 +1229,29 @@ export default function activate(orca: OrcaWorkerApi): void {
           workingEntries
         })
 
+        let bridgeResult: BridgeSessionsResult | null = null
+        let bridgeError: string | null = null
+        try {
+          bridgeResult = await listAgentSessions<BridgeSessionsResult>(
+            {
+              enabledSources: config.enabledSources,
+              perSourceLimit: 24,
+              priority: priorityLookup,
+              includeMagpie: config.enableMagpieAttribution,
+              magpieRoutingDir: config.magpieRoutingDir || undefined
+            },
+            { timeoutMs: 60_000 }
+          )
+        } catch (error) {
+          bridgeError = error instanceof Error ? error.message : String(error)
+        }
+        const bridgeNames = new Map<string, { name: string; source?: string }>(
+          Object.entries(bridgeResult?.names || {})
+        )
+        const mergedNames = mergeSessionNames(domainIndex.nameByIdVariant, bridgeNames)
         const scanNowMs = Date.now()
-        const sessions = collectAllSessions(config, homeDir, 24, priorityLookup).map((s) => {
+        const localSessions = collectAllSessions(config, homeDir, 24, priorityLookup)
+        const sessions = [...localSessions, ...(bridgeResult?.sessions || [])].map((s) => {
           const lastAct = Math.max(
             s.updatedAt || 0,
             s.latestTurn?.endedAt || 0,
@@ -1244,9 +1281,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           sessions.push(...titledSessions)
         }
         if (config.enableMagpieAttribution) {
+          const localOnly = sessions.filter((s) => !s.originRoot)
           enrichSessionsWithMagpie(
-            sessions,
-            magpieRoutingDirs(homeDir, effectiveExtraRoots, config.magpieRoutingDir)
+            localOnly,
+            magpieRoutingDirs(homeDir, config.magpieRoutingDir)
           )
         }
 
@@ -1285,32 +1323,31 @@ export default function activate(orca: OrcaWorkerApi): void {
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
 
-        const scanStats = getExtraRootScanStats()
-        const extraSessionCount = sessions.filter((x) => x.originRoot).length
+        const bridgeSessionCount = sessions.filter((x) => x.originRoot).length
         const diagnostics: DiagnosticsInfo = {
-          extraHomeRoots: effectiveExtraRoots,
-          roots: effectiveExtraRoots.map((root) => {
-            const stat = scanStats.find((r) => r.root === root)
-            const nameStat = extraNames.statuses.find((r) => r.root === root)
-            return {
-              root,
-              sessionCount: sessions.filter((x) => x.originRoot === root).length,
-              lastScanAt: stat?.lastScanAt ?? null,
-              readable: stat?.readable ?? null,
-              nameCount: nameStat?.nameCount ?? 0,
-              nameDbReadable: nameStat?.readable ?? null,
-              ...(nameStat?.error ? { nameDbError: nameStat.error } : {})
-            }
-          }),
-          localSessionCount: sessions.length - extraSessionCount,
+          ...(bridgeResult || bridgeError
+            ? {
+                wsl: {
+                  distro: bridgeResult?.distro || '',
+                  readable: bridgeResult?.readable ?? false,
+                  sessionCount: bridgeSessionCount,
+                  nameCount: bridgeResult?.diagnostics.nameDb.nameCount ?? 0,
+                  nameDbReadable: bridgeResult?.diagnostics.nameDb.readable ?? false,
+                  ...(bridgeResult?.diagnostics.nameDb.error
+                    ? { nameDbError: bridgeResult.diagnostics.nameDb.error }
+                    : {}),
+                  lastScanAt: bridgeResult?.scannedAt ?? null,
+                  ...(bridgeError ? { error: bridgeError } : {})
+                }
+              }
+            : {}),
+          localSessionCount: sessions.length - bridgeSessionCount,
           ...(branchNote ? { branchNote } : {}),
           ...(fallbackBlockedReason
             ? { fallbackNote: fallbackBlockedReason }
-            : active && !active.originRoot && extraSessionCount > 0
-              ? { fallbackNote: '当前显示聚焦/本机匹配会话，额外根会话未回退显示' }
-              : effectiveExtraRoots.length && extraSessionCount === 0
-                ? { fallbackNote: '额外根已设置但扫到 0 个会话（路径不可读或该 home 下无 pi/codex 等日志）' }
-                : {})
+            : active && !active.originRoot && bridgeSessionCount > 0
+              ? { fallbackNote: '当前显示聚焦/本机匹配会话，WSL 会话未回退显示' }
+              : {})
         }
 
         const state: MetricsStatePayload = {
@@ -1665,7 +1702,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           lastEventSessionByWorkspace.set(wsKey, { sessionId: payload.sessionId, source: evSource })
         }
       }
-      invalidateExtraRootCache()
       scheduleDebouncedRefresh(180)
     }),
     orca.events.on('workspace.changed', (payload) => {
@@ -1678,15 +1714,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastEventFocusedHint = extractFocusedSessionHint(ctx)
       lastEventFocusedHintAt = Date.now()
       branchHeadCache = null
-      invalidateExtraRootCache()
-      invalidateExtraRootNameCache()
       scheduleDebouncedRefresh(50)
     }),
     orca.settings.onDidChange(() => {
       const runSync = () =>
         syncSettings().then((applied) => {
           if (!applied || stopped) return
-          invalidateExtraRootNameCache()
           restartPollTimer()
           applyConfigToLastState()
           void refresh()

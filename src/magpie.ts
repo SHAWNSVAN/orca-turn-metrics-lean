@@ -92,34 +92,13 @@ function ingest(cache: FileCache, text: string): void {
   }
 }
 
-// UNC routing dirs (WSL home over \\wsl.localhost) must not be stat'ed on
-// every 1-3s poll — that defeats the extra-root 15s scan throttle and can
-// keep the distro awake. Cache the stat result (including "no such file")
-// for 15s; attribution then lags at most one extra-root scan cycle, the
-// same freshness as the sessions it annotates. Local dirs stat every time.
-const UNC_STAT_TTL_MS = 15_000
-const uncStatCache = new Map<string, { at: number; cache: FileCache | null }>()
-
-function isUncDir(dir: string): boolean {
-  return dir.startsWith('\\\\') || dir.startsWith('//')
+// Routing dirs to scan: explicit override, else home's magpie routing dir.
+export function magpieRoutingDirs(homeDir: string, overrideDir?: string): string[] {
+  if (overrideDir && overrideDir.trim()) return [overrideDir.trim()]
+  return [path.join(homeDir, '.config', 'magpie', 'routing')]
 }
 
-function readRoutingFile(
-  filePath: string,
-  unc = false,
-  nowMs = Date.now()
-): FileCache | null {
-  if (unc) {
-    const hit = uncStatCache.get(filePath)
-    if (hit && nowMs - hit.at < UNC_STAT_TTL_MS) return hit.cache
-  }
-  const cache = readRoutingFileUncached(filePath)
-  if (unc) uncStatCache.set(filePath, { at: nowMs, cache })
-  return cache
-}
-
-/** Incremental read: parse only appended bytes; first read takes the tail. */
-function readRoutingFileUncached(filePath: string): FileCache | null {
+function readRoutingFile(filePath: string): FileCache | null {
   let stat: fs.Stats
   try {
     stat = fs.statSync(filePath)
@@ -173,19 +152,6 @@ function dateName(d: Date): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}.jsonl`
 }
 
-/** Routing dirs to scan: explicit override, else home + extra roots. */
-export function magpieRoutingDirs(
-  homeDir: string,
-  extraRoots: string[],
-  overrideDir?: string
-): string[] {
-  if (overrideDir && overrideDir.trim()) return [overrideDir.trim()]
-  const dirs = [path.join(homeDir, '.config', 'magpie', 'routing')]
-  for (const root of extraRoots) {
-    dirs.push(path.join(root, '.config', 'magpie', 'routing'))
-  }
-  return [...new Set(dirs)]
-}
 
 /**
  * Load today+yesterday routing files once per refresh. Previously every
@@ -196,14 +162,11 @@ function loadRoutingCaches(dirs: string[], nowMs: number): FileCache[] {
   const out: FileCache[] = []
   const seen = new Set<string>()
   for (const dir of dirs) {
-    const unc = isUncDir(dir)
     for (const dayMs of [nowMs, nowMs - 86_400_000]) {
-      // Manual concat preserves the UNC prefix (path.join normalises it
-      // away on POSIX and is unnecessary here); Windows accepts the mix.
-      const file = `${dir.replace(/[\\/]+$/, '')}/${dateName(new Date(dayMs))}`
+      const file = path.join(dir, dateName(new Date(dayMs)))
       if (seen.has(file)) continue
       seen.add(file)
-      const cache = readRoutingFile(file, unc, nowMs)
+      const cache = readRoutingFile(file)
       if (cache) out.push(cache)
     }
   }

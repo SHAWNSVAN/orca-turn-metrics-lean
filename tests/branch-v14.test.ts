@@ -11,12 +11,9 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { readFileSync } from 'node:fs'
 import {
-  mapLinuxPathViaRoots,
   parseGitHead,
   readBranchFromGitHead,
   resolveFocusedBranch,
-  resolveGitDirTarget,
-  resolveWorkspaceFsPath,
   truncateBranch
 } from '../src/branch.ts'
 import { formatStatusBarText, type SessionMetrics } from '../src/protocol.ts'
@@ -63,69 +60,21 @@ test('truncateBranch: 24-char budget including ellipsis', () => {
   assert.equal(truncateBranch('  main  '), 'main')
 })
 
-test('mapLinuxPathViaRoots: WSL UNC root maps home and whole distro', () => {
-  assert.equal(
-    mapLinuxPathViaRoots('/home/shawn/repo', [WSL_ROOT]),
-    '\\\\wsl.localhost\\Ubuntu\\home\\shawn\\repo'
-  )
-  assert.equal(mapLinuxPathViaRoots('/home/shawn', [WSL_ROOT]), WSL_ROOT)
-  // Outside home still maps: the UNC root names the whole distro fs.
-  assert.equal(
-    mapLinuxPathViaRoots('/srv/repo', [WSL_ROOT]),
-    '\\\\wsl.localhost\\Ubuntu\\srv\\repo'
-  )
-  assert.equal(
-    mapLinuxPathViaRoots('/home/shawn/repo', ['\\\\wsl$\\Ubuntu\\home\\shawn\\']),
-    '\\\\wsl$\\Ubuntu\\home\\shawn\\repo'
-  )
-  assert.equal(mapLinuxPathViaRoots('/home/shawn/repo', []), null)
-  assert.equal(mapLinuxPathViaRoots('relative/path', [WSL_ROOT]), null)
-})
 
-test('mapLinuxPathViaRoots: non-WSL UNC root only maps its home tail', () => {
-  const root = '\\\\fileserver\\share\\home\\shawn'
-  assert.equal(mapLinuxPathViaRoots('/home/shawn/repo', [root]), root + '\\repo')
-  assert.equal(mapLinuxPathViaRoots('/home/other/repo', [root]), null)
-  assert.equal(mapLinuxPathViaRoots('/srv/repo', [root]), null)
-  assert.equal(
-    mapLinuxPathViaRoots('/root/repo', ['\\\\fileserver\\share\\root']),
-    '\\\\fileserver\\share\\root\\repo'
-  )
-})
 
-test('resolveWorkspaceFsPath: UNC/drive passthrough, Linux mapping, refusals', () => {
-  assert.equal(resolveWorkspaceFsPath(WSL_ROOT + '\\repo', []).fsPath, WSL_ROOT + '\\repo')
-  assert.equal(resolveWorkspaceFsPath('C:\\Users\\shawn\\repo', []).fsPath, 'C:\\Users\\shawn\\repo')
-  assert.equal(
-    resolveWorkspaceFsPath('//wsl.localhost/Ubuntu/home/shawn/repo', []).fsPath,
-    '\\\\wsl.localhost\\Ubuntu\\home\\shawn\\repo'
-  )
-  assert.equal(
-    resolveWorkspaceFsPath('/home/shawn/repo', [WSL_ROOT], 'win32').fsPath,
-    '\\\\wsl.localhost\\Ubuntu\\home\\shawn\\repo'
-  )
-  // macOS/Linux: POSIX workspace path is local, read directly.
-  assert.equal(resolveWorkspaceFsPath('/Users/shawn/repo', [], 'darwin').fsPath, '/Users/shawn/repo')
-  const unmapped = resolveWorkspaceFsPath('/home/shawn/repo', [], 'win32')
-  assert.equal(unmapped.fsPath, null)
-  assert.match(unmapped.note || '', /extraHomeRoots/)
-  assert.equal(resolveWorkspaceFsPath('', []).fsPath, null)
-  assert.equal(resolveWorkspaceFsPath(undefined, []).fsPath, null)
-  assert.equal(resolveWorkspaceFsPath('relative/repo', [WSL_ROOT], 'win32').fsPath, null)
-})
 
 test('readBranchFromGitHead: repo root, walk-up from subdir, detached', () => {
   const repo = tmpRepo('ref: refs/heads/unit-branch\n')
-  assert.equal(readBranchFromGitHead(repo, []).branch, 'unit-branch')
+  assert.equal(readBranchFromGitHead(repo).branch, 'unit-branch')
   const sub = path.join(repo, 'a', 'b', 'c')
   fs.mkdirSync(sub, { recursive: true })
-  assert.equal(readBranchFromGitHead(sub, []).branch, 'unit-branch')
+  assert.equal(readBranchFromGitHead(sub).branch, 'unit-branch')
 
   const detached = tmpRepo('94ca8e9abcdef0123456789abcdef0123456789a\n')
-  assert.equal(readBranchFromGitHead(detached, []).branch, 'detached@94ca8e9')
+  assert.equal(readBranchFromGitHead(detached).branch, 'detached@94ca8e9')
 
   const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-nogit-'))
-  const miss = readBranchFromGitHead(bare, [])
+  const miss = readBranchFromGitHead(bare)
   // tmpdir ancestors have no .git in the test environment; if they ever
   // do, this asserts the note shape instead of a false branch.
   if (miss.branch === null) assert.match(miss.note || '', /未找到 \.git/)
@@ -139,51 +88,26 @@ test('readBranchFromGitHead: .git file with relative gitdir (worktree)', () => {
   const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-wt-'))
   const rel = path.relative(wt, wtGitDir)
   fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${rel}\n`)
-  assert.equal(readBranchFromGitHead(wt, []).branch, 'task-x')
+  assert.equal(readBranchFromGitHead(wt).branch, 'task-x')
 })
 
-test('resolveGitDirTarget: Linux-absolute gitdir remaps via extra roots', () => {
-  assert.equal(
-    resolveGitDirTarget(
-      '/home/shawn/repo/.git/worktrees/task-x',
-      '\\\\wsl.localhost\\Ubuntu\\home\\shawn\\repo-wt',
-      [WSL_ROOT],
-      'win32'
-    ),
-    '\\\\wsl.localhost\\Ubuntu\\home\\shawn\\repo\\.git\\worktrees\\task-x'
-  )
-  assert.equal(
-    resolveGitDirTarget('/home/shawn/repo/.git/worktrees/task-x', '/home/shawn/repo-wt', [], 'win32'),
-    null
-  )
-  // macOS/Linux: Linux-absolute gitdir is a local path as-is.
-  assert.equal(
-    resolveGitDirTarget('/home/shawn/repo/.git/worktrees/task-x', '/home/shawn/repo-wt', [], 'linux'),
-    '/home/shawn/repo/.git/worktrees/task-x'
-  )
-  assert.equal(
-    resolveGitDirTarget('C:\\repo\\.git\\worktrees\\task-x', 'C:\\repo-wt', []),
-    'C:\\repo\\.git\\worktrees\\task-x'
-  )
-  assert.equal(resolveGitDirTarget('', '/x', []), null)
-})
 
 test('resolveFocusedBranch: host wins, HEAD fallback, unknown note', () => {
   // Host branch wins even when the path is unreadable.
   assert.deepEqual(
-    resolveFocusedBranch({ path: '/nonexistent', branch: ' host-branch ' }, []),
+    resolveFocusedBranch({ path: '/nonexistent', branch: ' host-branch ' }),
     { branch: 'host-branch', source: 'host' }
   )
   const repo = tmpRepo('ref: refs/heads/from-head\n')
   assert.deepEqual(
-    resolveFocusedBranch({ path: repo, branch: '' }, []),
+    resolveFocusedBranch({ path: repo, branch: '' }),
     { branch: 'from-head', source: 'head' }
   )
-  const unknown = resolveFocusedBranch({ path: '/home/shawn/repo', branch: null }, [], 'win32')
+  const unknown = resolveFocusedBranch({ path: '/home/shawn/repo', branch: null })
   assert.equal(unknown.branch, null)
   assert.match(unknown.note || '', /branch 未知/)
   // No focused workspace: silent, no diagnostics noise.
-  assert.deepEqual(resolveFocusedBranch(null, []), { branch: null, source: null })
+  assert.deepEqual(resolveFocusedBranch(null), { branch: null, source: null })
 })
 
 test('status bar: branch prefix, truncation, omission, anti-串台', () => {

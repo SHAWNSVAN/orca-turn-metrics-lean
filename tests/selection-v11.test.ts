@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { collectAllSessions, invalidateExtraRootCache } from '../src/adapters/index.ts'
+import { collectAllSessions } from '../src/adapters/index.ts'
 import type { PluginConfig, SessionMetrics } from '../src/protocol.ts'
 import { pickActiveSession } from '../src/selection.ts'
 
@@ -50,26 +50,3 @@ test('focus switch A->B shows B even if B is old/expired', () => {
   assert.equal(r.session?.key, B.key)
 })
 
-test('extra-root cache invalidation forces rescan', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-v11-'))
-  const sessDir = path.join(root, '.pi', 'agent', 'sessions', '--home-shawn-proj--')
-  fs.mkdirSync(sessDir, { recursive: true })
-  const file = path.join(sessDir, '2026-12-16T00-00-00-000Z_aaa.jsonl')
-  const line = (id: string) => [
-    JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd: '/home/shawn/proj' }),
-    JSON.stringify({ type: 'message', id: 'm1', timestamp: new Date().toISOString(), message: { role: 'assistant', model: 'group/executor', usage: { input: 100, output: 10, cacheRead: 900, cacheWrite: 0, totalTokens: 1010 }, timestamp: new Date().toISOString() } })
-  ].join('\n')
-  fs.writeFileSync(file, line('aaa'))
-  const config = {
-    enabledSources: { pi: true, codex: true }, extraHomeRoots: root,
-    piSessionsPath: '', hermesStatePath: '', opencodeDbPath: ''
-  } as unknown as PluginConfig
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-v11-home-'))
-  const first = collectAllSessions(config, home, 24, [])
-  assert.ok(first.some((s) => s.sessionId.includes('aaa')), JSON.stringify(first.map((s) => s.sessionId)))
-  // New conversation appears in extra root; cached scan would miss it.
-  fs.writeFileSync(path.join(sessDir, '2026-12-16T01-00-00-000Z_bbb.jsonl'), line('bbb'))
-  invalidateExtraRootCache()
-  const second = collectAllSessions(config, home, 24, [])
-  assert.ok(second.some((s) => s.sessionId.includes('bbb')), 'new session visible after invalidation: ' + JSON.stringify(second.map((s) => s.sessionId)))
-})

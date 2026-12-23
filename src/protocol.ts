@@ -371,7 +371,7 @@ export interface SessionMetrics {
   hasMeasuredContext?: boolean
   /** Whether this session belongs to the currently focused workspace. */
   inFocusedWorkspace?: boolean
-  /** Extra home root this session was scanned from (e.g. a WSL home via UNC); unset for the local home. */
+  /** Origin root for sessions provided by an external source (e.g. wsl://Ubuntu from wsl-bridge); unset for the local home. */
   originRoot?: string
   /** magpie gateway attribution for the latest request, when routing logs exist. */
   magpie?: MagpieAttribution
@@ -384,10 +384,8 @@ export interface PluginConfig {
   panelTheme: PanelTheme
   language: LanguagePreference
   pollIntervalSec: number
-  /** Comma/semicolon-separated extra home roots to scan for agent logs (e.g. WSL homes via \\wsl.localhost\<distro>\home\<user>). */
-  extraHomeRoots: string
   enableMagpieAttribution: boolean
-  /** Override magpie routing log dir; empty = auto (~/.config/magpie/routing + extra roots). */
+  /** Override magpie routing log dir; empty = auto (~/.config/magpie/routing). */
   magpieRoutingDir: string
   opencodeDbPath: string
   piSessionsPath: string
@@ -399,27 +397,21 @@ export interface PluginConfig {
 
 export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning'
 
-export interface RootScanDiagnostic {
-  root: string
+
+export interface BridgeDiagnostics {
+  distro: string
+  readable: boolean
   sessionCount: number
-  /** Epoch ms of the last actual scan of this root (extra roots scan at most every 15s). */
-  lastScanAt: number | null
-  /** Whether the root directory existed/readable at last scan; null = not scanned yet. */
-  readable: boolean | null
-  /** Conversation names held from this root's .orca name DB (last good read). */
-  nameCount?: number
-  /** Whether the last name-DB read succeeded; null = never attempted. */
-  nameDbReadable?: boolean | null
-  /** Why the last name-DB read failed (direct + snapshot attempts), when applicable. */
+  nameCount: number
+  nameDbReadable: boolean
   nameDbError?: string
+  lastScanAt: number | null
+  error?: string
 }
 
 export interface DiagnosticsInfo {
-  /** Effective parsed extraHomeRoots (after unescaping/dedupe), empty = not configured. */
-  extraHomeRoots: string[]
-  roots: RootScanDiagnostic[]
+  wsl?: BridgeDiagnostics
   localSessionCount: number
-  /** Why extra-root (WSL) sessions are not being shown, when applicable. */
   fallbackNote?: string
   /** Why the focused workspace's branch is unknown, when applicable. */
   branchNote?: string
