@@ -326,7 +326,7 @@ test('remote reader merges sessions with key prefix/remoteName, preserves local 
   assert.match(reader.getDiagnostics()[0].error ?? '', /host list/)
 })
 
-test('panel shows remote source label, diagnostics and pin action', async () => {
+test('panel shows remote diagnostics and has no session list UI', async () => {
   const appJs = readFileSync(new URL('../panel/app.js', import.meta.url), 'utf8')
   function fakeElement() {
     const el: any = {
@@ -355,7 +355,16 @@ test('panel shows remote source label, diagnostics and pin action', async () => 
     selectedKey: null,
     pinnedKey: null,
     followMode: 'workspace-recent',
-    active: null,
+    active: {
+      key: 'remote:win:pi:1',
+      source: 'pi',
+      title: '远端会话',
+      model: 'gpt-test',
+      remoteName: 'win',
+      remoteHost: 'win',
+      totals: {},
+      latestTurn: null
+    },
     focusedAgent: null,
     sessions: [
       {
@@ -394,14 +403,10 @@ test('panel shows remote source label, diagnostics and pin action', async () => 
   vm.createContext(sandbox)
   vm.runInContext(appJs, sandbox)
   await new Promise((resolve) => setImmediate(resolve))
-  assert.match(els.groups.innerHTML, /远端 win/)
-  assert.match(els.groups.innerHTML, /data-key="remote:win:pi:1"/)
+  assert.doesNotMatch(appJs, /sessionListHtml|会话列表|data-key|pinSession/)
+  assert.doesNotMatch(els.groups.innerHTML, /会话列表|data-key=/)
+  assert.match(els.groups.innerHTML, /远端 win@win/)
   assert.match(els.diag.textContent, /远端 win：1 sessions/)
   assert.match(els.diag.textContent, /远端 nas：错误 timeout/)
-  els.groups.listeners.click({
-    target: {
-      closest: () => ({ getAttribute: () => 'remote:win:pi:1' })
-    }
-  })
-  assert.ok(rpcCalls.some(([name, input]) => name === 'pinSession' && input?.key === 'remote:win:pi:1'))
+  assert.ok(!rpcCalls.some(([name]) => name === 'pinSession'))
 })

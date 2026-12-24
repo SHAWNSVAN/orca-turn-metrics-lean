@@ -86,24 +86,6 @@ function renderDiag(next) {
 let lastSeq = -1
 let state = null
 
-function sessionListHtml(next) {
-  const list = Array.isArray(next.sessions) ? next.sessions : []
-  if (!list.length) return ''
-  const items = list.map((s) => {
-    const selected = s.key === next.selectedKey || s.key === next.active?.key
-    const tags = []
-    if (s.remoteName) tags.push(`远端 ${s.remoteName}${s.remoteHost ? '@' + s.remoteHost : ''}`)
-    else if (s.originRoot) tags.push(s.originRoot)
-    if (s.running) tags.push('运行中')
-    if (s.inFocusedWorkspace === false) tags.push('非当前工作区')
-    const meta = [s.source || '', s.model || '模型未知', ...tags].filter(Boolean).join(' · ')
-    return `<button type="button" class="session-item${selected ? ' on' : ''}" data-key="${esc(s.key)}">` +
-      `<span class="session-name">${esc(s.title || s.sessionId || '未命名会话')}</span>` +
-      `<span class="session-meta">${esc(meta)}</span></button>`
-  }).join('')
-  return `<section class="card"><h2 class="card-title">会话列表</h2><div class="session-list">${items}</div></section>`
-}
-
 function render(next) {
   if (!next || typeof next !== 'object') return
   if (typeof next.stateSeq === 'number') {
@@ -113,7 +95,6 @@ function render(next) {
   state = next
   renderDiag(next)
   const a = next.active
-  const listHtml = sessionListHtml(next)
   $('liveBadge').hidden = !(a && (a.running || a.latestTurn?.live))
 
 
@@ -127,7 +108,7 @@ function render(next) {
 
   if (!a) {
     const fa = next.focusedAgent
-    $('groups').innerHTML = listHtml + '<section class="card"><span class="muted">' +
+    $('groups').innerHTML = '<section class="card"><span class="muted">' +
       (fa && !fa.hasLocalMetrics
         ? `${esc(fa.name)} 无本地用量日志（lean 版只读 pi / codex / hermes / opencode / mcode），不显示其他会话的数字。`
         : '当前没有可显示的会话（pi / codex / hermes / opencode / mcode）。') +
@@ -173,7 +154,7 @@ function render(next) {
     metric('输出 / 思考', fmtTok(t.output)) +
     metric('思考占比', rp == null ? '未单独上报' : rp + '%'))
 
-  $('groups').innerHTML = listHtml + sessionGroup + usageGroup + speedGroup + thinkGroup
+  $('groups').innerHTML = sessionGroup + usageGroup + speedGroup + thinkGroup
 
 
   const turns = Array.isArray(a.turns) ? a.turns.slice(0, 15) : []
@@ -205,16 +186,5 @@ async function rpc(name, input) {
 }
 
 $('refreshBtn').addEventListener('click', () => void rpc('refresh'))
-const groupsEl = $('groups')
-if (groupsEl && typeof groupsEl.addEventListener === 'function') {
-  groupsEl.addEventListener('click', (event) => {
-    const target = event && event.target
-    const btn = target && typeof target.closest === 'function' ? target.closest('button[data-key]') : null
-    if (!btn) return
-    const key = btn.getAttribute('data-key')
-    if (key) void rpc('pinSession', { key })
-  })
-}
-
 if (window.orca?.plugin?.on) window.orca.plugin.on('metrics.updated', render)
 void rpc('getState')

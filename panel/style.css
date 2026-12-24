@@ -77,11 +77,6 @@ button.on::before{content:"✓ "}
 #groups{display:flex;flex-direction:column;gap:10px}
 .session-name{font-size:14px;font-weight:600;line-height:1.6;overflow-wrap:anywhere}
 .session-meta{color:var(--fgColor-muted);overflow-wrap:anywhere}
-.session-list{display:flex;flex-direction:column;gap:6px}
-.session-item{display:flex;flex-direction:column;align-items:stretch;gap:2px;text-align:left;padding:6px 8px;line-height:1.4;font-weight:400}
-.session-item.on{font-weight:600}
-.session-item .session-name{font-size:13px}
-.session-item .session-meta{font-size:12px}
 .metric{display:grid;grid-template-columns:96px 1fr;gap:4px 12px;padding:5px 0;align-items:baseline}
 .metric + .metric{border-top:1px solid var(--borderColor-muted)}
 .metric .k{color:var(--fgColor-muted)}
