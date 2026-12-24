@@ -373,6 +373,10 @@ export interface SessionMetrics {
   inFocusedWorkspace?: boolean
   /** Origin root for sessions provided by an external source (e.g. wsl://Ubuntu from wsl-bridge); unset for the local home. */
   originRoot?: string
+  /** Display name of the paired host that provided this session via beacon. */
+  remoteName?: string
+  /** Paired host id that provided this session via beacon. */
+  remoteHost?: string
   /** magpie gateway attribution for the latest request, when routing logs exist. */
   magpie?: MagpieAttribution
 }
@@ -409,8 +413,18 @@ export interface BridgeDiagnostics {
   error?: string
 }
 
+export interface RemoteHostDiagnostics {
+  id: string
+  name: string
+  sessionCount: number
+  lastSuccessAt?: number
+  error?: string
+}
+
 export interface DiagnosticsInfo {
   wsl?: BridgeDiagnostics
+  /** Paired hosts read through Orca plugin logs (remote beacons). */
+  remoteHosts?: RemoteHostDiagnostics[]
   localSessionCount: number
   fallbackNote?: string
   /** Why the focused workspace's branch is unknown, when applicable. */

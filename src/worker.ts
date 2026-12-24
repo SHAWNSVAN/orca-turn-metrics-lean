@@ -1,9 +1,17 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { listAgentSessions, getWorkspaceBranch } from './wsl-bridge-client.ts'
 import { collectAllSessions } from './adapters/index.ts'
+import {
+  BEACON_INTERVAL_MS,
+  REMOTE_POLL_INTERVAL_MS,
+  RemoteBeaconReader,
+  encodeBeaconLines,
+  mergeRemoteSessions
+} from './remote-beacons.ts'
 import { enrichSessionsWithMagpie, magpieRoutingDirs } from './magpie.ts'
 import {
   defaultHomeDir,
@@ -284,6 +292,39 @@ export default function activate(orca: OrcaWorkerApi): void {
   let stopped = false
   let refreshing = false
   let pendingRefresh = false
+  let remotePollTimer: ReturnType<typeof setInterval> | null = null
+  let remotePolling = false
+  let beaconTimer: ReturnType<typeof setInterval> | null = null
+  const remoteReader = new RemoteBeaconReader()
+  let lastRemoteVersion = remoteReader.getVersion()
+  const beaconRunId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  let beaconSeq = 0
+  let lastBeaconEmitAt = 0
+  const emitBeacon = (state: MetricsStatePayload | null): void => {
+    if (stopped || !state) return
+    if (typeof orca.log !== 'function') return
+    const nowMs = Date.now()
+    if (nowMs - lastBeaconEmitAt < BEACON_INTERVAL_MS) return
+    const beaconSessions = state.sessions.filter((session) => !session.remoteName)
+    try {
+      const lines = encodeBeaconLines(beaconSessions, {
+        host: os.hostname() || 'local',
+        run: beaconRunId,
+        seq: ++beaconSeq,
+        at: nowMs
+      })
+      for (const line of lines) {
+        try {
+          orca.log(line)
+        } catch {
+          /* logging must never break local refresh */
+        }
+      }
+      lastBeaconEmitAt = nowMs
+    } catch {
+      /* beacon encoding failure must never break local refresh */
+    }
+  }
   let inFlightRefresh: Promise<MetricsStatePayload> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -1288,6 +1329,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
         }
 
+        const mergedSessions = mergeRemoteSessions(sessions, remoteReader.getSessions())
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
           workspaceSessionPrefixes: workspaceSessionPrefixes.any,
@@ -1297,7 +1339,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           otherWorkspaceNativeIds: domainMatch.otherWorkspaceNativeIds,
           strictWorkspaceIsolation
         }
-        const { session: active, followMode, focusedAgent, fallbackBlockedReason } = pickActiveSession(sessions, {
+        const { session: active, followMode, focusedAgent, fallbackBlockedReason } = pickActiveSession(mergedSessions, {
           pinnedKey,
           ...focusScopeOpts,
           hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
@@ -1313,8 +1355,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           lastEventSessionId,
           lastEventSource: lastEventEntry?.source ?? null
         })
-        const orderedSessions = orderSessionsForDisplay(sessions, focusScopeOpts)
+        const orderedSessions = orderSessionsForDisplay(mergedSessions, focusScopeOpts)
         let displaySessions = orderedSessions.slice(0, 24)
+        for (const session of orderedSessions) {
+          if (!session.remoteName || displaySessions.some((x) => x.key === session.key)) continue
+          if (displaySessions.length >= 48) break
+          displaySessions.push(session)
+        }
         if (active && !displaySessions.some((s) => s.key === active.key)) {
           const activeTagged = orderedSessions.find((s) => s.key === active.key) || active
           displaySessions = [activeTagged, ...displaySessions.slice(0, 23)]
@@ -1340,6 +1387,9 @@ export default function activate(orca: OrcaWorkerApi): void {
                   ...(bridgeError ? { error: bridgeError } : {})
                 }
               }
+            : {}),
+          ...(remoteReader.getDiagnostics().length > 0
+            ? { remoteHosts: remoteReader.getDiagnostics() }
             : {}),
           localSessionCount: sessions.length - bridgeSessionCount,
           ...(branchNote ? { branchNote } : {}),
@@ -1370,6 +1420,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (stopped) return state
         lastState = state
         broadcastState(state)
+        emitBeacon(state)
         return state
       } finally {
         refreshing = false
@@ -1413,6 +1464,32 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!stopped) void refresh()
     }, delayMs)
     pollTimer.unref?.()
+  }
+
+  const startBeaconTimer = (): void => {
+    if (beaconTimer) clearInterval(beaconTimer)
+    beaconTimer = setInterval(() => {
+      if (!stopped) emitBeacon(lastState)
+    }, BEACON_INTERVAL_MS)
+    beaconTimer.unref?.()
+  }
+
+  const runRemotePoll = async (): Promise<void> => {
+    if (stopped || remotePolling) return
+    remotePolling = true
+    try {
+      await remoteReader.poll()
+      if (stopped) return
+      const version = remoteReader.getVersion()
+      if (version !== lastRemoteVersion) {
+        lastRemoteVersion = version
+        scheduleDebouncedRefresh(50)
+      }
+    } catch {
+      /* remote errors are isolated in diagnostics and never block local polls */
+    } finally {
+      remotePolling = false
+    }
   }
 
   const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
@@ -1780,6 +1857,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (stopped) return
     restartPollTimer()
     void refresh()
+    startBeaconTimer()
+    void runRemotePoll()
+    remotePollTimer = setInterval(() => {
+      if (!stopped) void runRemotePoll()
+    }, REMOTE_POLL_INTERVAL_MS)
+    remotePollTimer.unref?.()
   })
 
   activeDispose = () => {
@@ -1787,9 +1870,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (pollTimer) clearTimeout(pollTimer)
     if (debounceTimer) clearTimeout(debounceTimer)
     if (pendingTimer) clearTimeout(pendingTimer)
+    if (remotePollTimer) clearInterval(remotePollTimer)
+    if (beaconTimer) clearInterval(beaconTimer)
     pollTimer = null
     debounceTimer = null
     pendingTimer = null
+    remotePollTimer = null
+    beaconTimer = null
     pendingPings.clear()
     for (const s of subs) {
       try {
