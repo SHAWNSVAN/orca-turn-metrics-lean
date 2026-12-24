@@ -756,6 +756,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       workingEntries.push({ id: trimmed, source: source ?? null })
     }
     let isSharedPathWorkspace = false
+    let workspaceLabels: SessionLabelEntry[] = []
 
     const rawAgents: Array<{
       terminalId?: string
@@ -843,7 +844,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       // Fetch workspace/project lists every refresh even without a focused
       // workspace: they feed session project/worktree labels. Failures are
       // silent and never block the local refresh path.
-      let workspaceLabels: SessionLabelEntry[] = []
       let workspaceRows: unknown[] = []
       if (orca.host.has('workspace.list')) {
         const wsList = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
