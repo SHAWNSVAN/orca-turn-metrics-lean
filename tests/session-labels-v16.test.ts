@@ -219,3 +219,9 @@ test('panel renders project/worktree/session as three lines without 会话 card-
   assert.doesNotMatch(html, /<h2 class="card-title">会话<\/h2>/)
   assert.doesNotMatch(html, /会话列表|data-key=/)
 })
+
+test('resolveHostContext keeps workspaceLabels in function scope', () => {
+  const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8')
+  assert.match(worker, /let workspaceLabels: SessionLabelEntry\[\] = \[\]/)
+  assert.doesNotMatch(worker, /const workspaceLabels = buildWorkspaceLabelIndex/)
+})

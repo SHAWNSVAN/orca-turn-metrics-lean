@@ -843,6 +843,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       // Fetch workspace/project lists every refresh even without a focused
       // workspace: they feed session project/worktree labels. Failures are
       // silent and never block the local refresh path.
+      let workspaceLabels: SessionLabelEntry[] = []
       let workspaceRows: unknown[] = []
       if (orca.host.has('workspace.list')) {
         const wsList = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
@@ -869,7 +870,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const projectList = await orca.host.call('project.list').catch(() => null)
         if (Array.isArray(projectList?.projects)) projectRows = projectList.projects
       }
-      const workspaceLabels = buildWorkspaceLabelIndex(workspaceRows, projectRows)
+      workspaceLabels = buildWorkspaceLabelIndex(workspaceRows, projectRows)
 
       // Without a focused workspace there is no selector to list agents by;
       // calling with undefined makes the host log selector_not_found every poll.
