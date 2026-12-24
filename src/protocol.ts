@@ -400,7 +400,6 @@ export interface PluginConfig {
   remoteServerBind: string
   remoteServerPort: number
   remoteServerToken: string
-  remoteCollectors: string
 }
 
 export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning'
@@ -426,16 +425,9 @@ export interface RemoteServerDiagnostics {
   error?: string
 }
 
-export interface RemoteCollectorDiagnostics {
-  name: string
-  error?: string
-  lastSuccessAt?: number
-}
-
 export interface DiagnosticsInfo {
   wsl?: BridgeDiagnostics
   remoteServer?: RemoteServerDiagnostics
-  remoteCollectors?: RemoteCollectorDiagnostics[]
   localSessionCount: number
   fallbackNote?: string
   /** Why the focused workspace's branch is unknown, when applicable. */

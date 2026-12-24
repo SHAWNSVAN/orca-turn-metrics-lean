@@ -50,7 +50,6 @@ import {
   type PluginConfig,
   type ResolvedLanguage,
   type DiagnosticsInfo,
-  type RemoteCollectorDiagnostics,
   type RemoteServerDiagnostics,
   type SessionMetrics,
   formatStatusBarText,
@@ -60,10 +59,6 @@ import {
   startRemoteSnapshotServer,
   type RemoteSnapshotHandle
 } from './remote-snapshot.ts'
-import {
-  collectRemoteSessions,
-  mergeRemoteSessions
-} from './remote-collector.ts'
 
 const PANEL_ID = 'turn-metrics-lean'
 const STATUS_BAR_ITEM_ID = 'metrics'
@@ -161,8 +156,7 @@ function defaultConfig(): PluginConfig {
     remoteServerName: '',
     remoteServerBind: '127.0.0.1',
     remoteServerPort: 4318,
-    remoteServerToken: '',
-    remoteCollectors: ''
+    remoteServerToken: ''
   }
 }
 
@@ -201,8 +195,6 @@ function getConfigSettingValue(cfg: PluginConfig, key: string): unknown {
       return cfg.remoteServerPort
     case 'remoteServerToken':
       return cfg.remoteServerToken
-    case 'remoteCollectors':
-      return cfg.remoteCollectors
     default:
       return undefined
   }
@@ -248,9 +240,6 @@ function applySettingKeyToConfig(cfg: PluginConfig, key: string, value: unknown)
       break
     case 'remoteServerToken':
       cfg.remoteServerToken = typeof value === 'string' ? value : ''
-      break
-    case 'remoteCollectors':
-      cfg.remoteCollectors = typeof value === 'string' ? value : ''
       break
   }
 }
@@ -351,8 +340,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   let remoteServerAttemptKey: string | null = null
   let remoteServerError: string | undefined
   let remoteServerChain: Promise<void> = Promise.resolve()
-  let remoteCollectorLastSuccess: Record<string, number> = {}
-  let remoteCollectorDiagnosticList: RemoteCollectorDiagnostics[] = []
 
   const subs: Disposable[] = []
 
@@ -383,8 +370,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         remoteServerName: typeof s.remoteServerName === 'string' ? s.remoteServerName : '',
         remoteServerBind: normalizeRemoteBind(s.remoteServerBind),
         remoteServerPort: normalizeRemotePort(s.remoteServerPort),
-        remoteServerToken: typeof s.remoteServerToken === 'string' ? s.remoteServerToken : '',
-        remoteCollectors: typeof s.remoteCollectors === 'string' ? s.remoteCollectors : ''
+        remoteServerToken: typeof s.remoteServerToken === 'string' ? s.remoteServerToken : ''
       }
       lastSettingsSyncAt = Date.now()
       return true
@@ -1266,16 +1252,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       resolvedLanguage,
       pinnedKey,
       diagnostics: lastState.diagnostics
-        ? {
-            ...lastState.diagnostics,
-            remoteServer: remoteServerDiagnostics(),
-            remoteCollectors: [...remoteCollectorDiagnosticList]
-          }
-        : {
-            localSessionCount: lastState.sessions.length,
-            remoteServer: remoteServerDiagnostics(),
-            remoteCollectors: [...remoteCollectorDiagnosticList]
-          },
+        ? { ...lastState.diagnostics, remoteServer: remoteServerDiagnostics() }
+        : { localSessionCount: lastState.sessions.length, remoteServer: remoteServerDiagnostics() },
       statusBarText: formatStatusBarText(lastState.active, lastState.followMode, lastState.focusedWorkspace?.branch),
       statusBarTone: statusBarTone(lastState.active)
     }
@@ -1458,21 +1436,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
         }
         snapshotSessions = sessions
-        let remoteResult = { sessions: [] as SessionMetrics[], diagnostics: [] as RemoteCollectorDiagnostics[], lastSuccessAt: {} as Record<string, number> }
-        try {
-          remoteResult = await collectRemoteSessions(config.remoteCollectors, {
-            lastSuccessAt: remoteCollectorLastSuccess
-          })
-        } catch {
-          remoteResult = {
-            sessions: [],
-            diagnostics: [{ name: 'remoteCollectors', error: '拉取远端会话失败' }],
-            lastSuccessAt: {}
-          }
-        }
-        remoteCollectorLastSuccess = remoteResult.lastSuccessAt
-        remoteCollectorDiagnosticList = remoteResult.diagnostics
-        const mergedSessions = mergeRemoteSessions(sessions, remoteResult.sessions)
 
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
@@ -1483,7 +1446,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           otherWorkspaceNativeIds: domainMatch.otherWorkspaceNativeIds,
           strictWorkspaceIsolation
         }
-        const { session: active, followMode, focusedAgent, fallbackBlockedReason } = pickActiveSession(mergedSessions, {
+        const { session: active, followMode, focusedAgent, fallbackBlockedReason } = pickActiveSession(sessions, {
           pinnedKey,
           ...focusScopeOpts,
           hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
@@ -1499,13 +1462,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           lastEventSessionId,
           lastEventSource: lastEventEntry?.source ?? null
         })
-        const orderedSessions = orderSessionsForDisplay(mergedSessions, focusScopeOpts)
+        const orderedSessions = orderSessionsForDisplay(sessions, focusScopeOpts)
         let displaySessions = orderedSessions.slice(0, 24)
-        for (const s of orderedSessions) {
-          if (!s.remoteName || displaySessions.some((x) => x.key === s.key)) continue
-          if (displaySessions.length >= 24 + 24) break
-          displaySessions.push(s)
-        }
         if (active && !displaySessions.some((s) => s.key === active.key)) {
           const activeTagged = orderedSessions.find((s) => s.key === active.key) || active
           displaySessions = [activeTagged, ...displaySessions.slice(0, 23)]
@@ -1533,7 +1491,6 @@ export default function activate(orca: OrcaWorkerApi): void {
               }
             : {}),
           remoteServer: remoteServerDiagnostics(),
-          remoteCollectors: [...remoteCollectorDiagnosticList],
           localSessionCount: sessions.length - bridgeSessionCount,
           ...(branchNote ? { branchNote } : {}),
           ...(fallbackBlockedReason
@@ -1615,16 +1572,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       updatedAt: nowMs,
       stateSeq: ++stateSeq,
       diagnostics: state.diagnostics
-        ? {
-            ...state.diagnostics,
-            remoteServer: remoteServerDiagnostics(),
-            remoteCollectors: [...remoteCollectorDiagnosticList]
-          }
-        : {
-            localSessionCount: state.sessions.length,
-            remoteServer: remoteServerDiagnostics(),
-            remoteCollectors: [...remoteCollectorDiagnosticList]
-          },
+        ? { ...state.diagnostics, remoteServer: remoteServerDiagnostics() }
+        : { localSessionCount: state.sessions.length, remoteServer: remoteServerDiagnostics() },
       statusBarText: formatStatusBarText(state.active, state.followMode, state.focusedWorkspace?.branch),
       statusBarTone: statusBarTone(state.active)
     }
