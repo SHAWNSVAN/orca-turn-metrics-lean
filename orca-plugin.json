@@ -52,48 +52,6 @@
     ],
     "settings": [
       {
-        "key": "remoteServerEnabled",
-        "title": "Remote Snapshot Server / 远端快照服务",
-        "description": "Serve read-only session metrics at GET /v1/snapshot with a bearer token. / 启用只读快照端点（需配置 token）。",
-        "type": "boolean",
-        "default": false
-      },
-      {
-        "key": "remoteServerName",
-        "title": "Snapshot Server Name / 快照服务名称",
-        "description": "Label returned in snapshot payloads. / 快照响应中的服务名称。",
-        "type": "string",
-        "default": ""
-      },
-      {
-        "key": "remoteServerBind",
-        "title": "Snapshot Server Bind Address / 快照服务绑定地址",
-        "description": "Bind address; empty falls back to 127.0.0.1. / 监听地址，留空回退 127.0.0.1。",
-        "type": "string",
-        "default": "127.0.0.1"
-      },
-      {
-        "key": "remoteServerPort",
-        "title": "Snapshot Server Port / 快照服务端口",
-        "description": "TCP port (0 picks a random port). / TCP 端口（0 为随机端口）。",
-        "type": "number",
-        "default": 4318
-      },
-      {
-        "key": "remoteServerToken",
-        "title": "Snapshot Server Token / 快照服务 Token",
-        "description": "Required bearer token; empty token refuses to start the server. / 必填 Bearer token，空 token 拒绝启动。",
-        "type": "string",
-        "default": ""
-      },
-      {
-        "key": "remoteCollectors",
-        "title": "Remote Collectors / 远端采集器",
-        "description": "JSON array of {name, url, token}. / JSON 数组字符串，元素 {name, url, token}。",
-        "type": "string",
-        "default": ""
-      },
-      {
         "key": "pollIntervalSec",
         "title": "Refresh Interval (Seconds) / 后台刷新间隔（秒）",
         "description": "Polling interval in seconds for scanning active sessions (min 2s, default 3s; paired with live events). / 定时扫描间隔（最小 2 秒，默认 3 秒）。",

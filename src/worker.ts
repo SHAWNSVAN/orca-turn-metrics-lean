@@ -50,15 +50,10 @@ import {
   type PluginConfig,
   type ResolvedLanguage,
   type DiagnosticsInfo,
-  type RemoteServerDiagnostics,
   type SessionMetrics,
   formatStatusBarText,
   statusBarTone
 } from './protocol.ts'
-import {
-  startRemoteSnapshotServer,
-  type RemoteSnapshotHandle
-} from './remote-snapshot.ts'
 
 const PANEL_ID = 'turn-metrics-lean'
 const STATUS_BAR_ITEM_ID = 'metrics'
@@ -151,12 +146,7 @@ function defaultConfig(): PluginConfig {
     hermesStatePath: '',
     dshSessionsPath: '',
     zcodeDbPath: '',
-    enabledSources: { codex: true, pi: true },
-    remoteServerEnabled: false,
-    remoteServerName: '',
-    remoteServerBind: '127.0.0.1',
-    remoteServerPort: 4318,
-    remoteServerToken: ''
+    enabledSources: { codex: true, pi: true }
   }
 }
 
@@ -185,16 +175,6 @@ function getConfigSettingValue(cfg: PluginConfig, key: string): unknown {
       return cfg.enableMagpieAttribution
     case 'magpieRoutingDir':
       return cfg.magpieRoutingDir
-    case 'remoteServerEnabled':
-      return cfg.remoteServerEnabled
-    case 'remoteServerName':
-      return cfg.remoteServerName
-    case 'remoteServerBind':
-      return cfg.remoteServerBind
-    case 'remoteServerPort':
-      return cfg.remoteServerPort
-    case 'remoteServerToken':
-      return cfg.remoteServerToken
     default:
       return undefined
   }
@@ -226,21 +206,6 @@ function applySettingKeyToConfig(cfg: PluginConfig, key: string, value: unknown)
     case 'magpieRoutingDir':
       cfg.magpieRoutingDir = typeof value === 'string' ? value : ''
       break
-    case 'remoteServerEnabled':
-      cfg.remoteServerEnabled = value === true
-      break
-    case 'remoteServerName':
-      cfg.remoteServerName = typeof value === 'string' ? value : ''
-      break
-    case 'remoteServerBind':
-      cfg.remoteServerBind = normalizeRemoteBind(value)
-      break
-    case 'remoteServerPort':
-      cfg.remoteServerPort = normalizeRemotePort(value)
-      break
-    case 'remoteServerToken':
-      cfg.remoteServerToken = typeof value === 'string' ? value : ''
-      break
   }
 }
 
@@ -265,18 +230,6 @@ function normalizePollSec(v: unknown): number {
   const n = Number(v)
   if (!Number.isFinite(n)) return 3
   return Math.min(60, Math.max(2, Math.round(n)))
-}
-
-function normalizeRemoteBind(v: unknown): string {
-  return typeof v === 'string' && v.trim() ? v.trim() : '127.0.0.1'
-}
-
-function normalizeRemotePort(v: unknown): number {
-  if (v === null || v === undefined) return 4318
-  if (typeof v === 'string' && !v.trim()) return 4318
-  const n = Number(v)
-  if (!Number.isInteger(n) || n < 0 || n > 65535) return 4318
-  return n
 }
 
 function orcaCliCandidates(): string[] {
@@ -335,11 +288,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pendingTimer: ReturnType<typeof setTimeout> | null = null
-  let snapshotSessions: SessionMetrics[] = []
-  let remoteServerHandle: RemoteSnapshotHandle | null = null
-  let remoteServerAttemptKey: string | null = null
-  let remoteServerError: string | undefined
-  let remoteServerChain: Promise<void> = Promise.resolve()
 
   const subs: Disposable[] = []
 
@@ -365,12 +313,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         enabledSources: {
           codex: s.enableCodex !== false,
           pi: s.enablePi !== false
-        },
-        remoteServerEnabled: s.remoteServerEnabled === true,
-        remoteServerName: typeof s.remoteServerName === 'string' ? s.remoteServerName : '',
-        remoteServerBind: normalizeRemoteBind(s.remoteServerBind),
-        remoteServerPort: normalizeRemotePort(s.remoteServerPort),
-        remoteServerToken: typeof s.remoteServerToken === 'string' ? s.remoteServerToken : ''
+        }
       }
       lastSettingsSyncAt = Date.now()
       return true
@@ -380,93 +323,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
   const initialSettingsReady = syncSettings()
-
-  const remoteServerConfigKey = (): string =>
-    JSON.stringify([
-      config.remoteServerEnabled,
-      config.remoteServerName,
-      config.remoteServerBind,
-      config.remoteServerPort,
-      config.remoteServerToken
-    ])
-
-  const remoteServerDiagnostics = (): RemoteServerDiagnostics => {
-    const handle = remoteServerHandle
-    return {
-      enabled: config.remoteServerEnabled,
-      running: Boolean(handle),
-      ...(handle
-        ? { host: handle.host, port: handle.port, url: handle.url }
-        : {}),
-      ...(remoteServerError ? { error: remoteServerError } : {})
-    }
-  }
-
-  const stopRemoteServerHandle = async (): Promise<void> => {
-    const handle = remoteServerHandle
-    remoteServerHandle = null
-    if (!handle) return
-    try {
-      await handle.stop()
-    } catch {
-      /* listener already closed */
-    }
-  }
-
-  const reconcileRemoteServerNow = async (): Promise<void> => {
-    if (stopped) {
-      await stopRemoteServerHandle()
-      return
-    }
-    const desiredKey = remoteServerConfigKey()
-    if (remoteServerAttemptKey === desiredKey) return
-    await stopRemoteServerHandle()
-    remoteServerError = undefined
-    remoteServerAttemptKey = desiredKey
-    if (config.remoteServerEnabled) {
-      try {
-        const handle = await startRemoteSnapshotServer({
-          token: config.remoteServerToken,
-          name: config.remoteServerName,
-          bind: config.remoteServerBind,
-          port: config.remoteServerPort,
-          getSessions: () => snapshotSessions
-        })
-        if (stopped) await handle.stop().catch(() => undefined)
-        else remoteServerHandle = handle
-      } catch (error) {
-        remoteServerError = error instanceof Error ? error.message : String(error)
-      }
-    }
-    if (stopped) {
-      await stopRemoteServerHandle()
-      return
-    }
-    applyConfigToLastState()
-  }
-
-  const maybeReconcileRemoteServer = (): Promise<void> => {
-    if (stopped || remoteServerAttemptKey === remoteServerConfigKey()) {
-      return remoteServerChain
-    }
-    const task = remoteServerChain
-      .then(reconcileRemoteServerNow, reconcileRemoteServerNow)
-      .catch(() => undefined)
-    remoteServerChain = task
-    return task
-  }
-
-  const stopRemoteServer = (): Promise<void> => {
-    const task = remoteServerChain
-      .then(async () => {
-        await stopRemoteServerHandle()
-        remoteServerAttemptKey = null
-        remoteServerError = undefined
-      })
-      .catch(() => undefined)
-    remoteServerChain = task
-    return task
-  }
 
   const syncCollapsedSections = async (): Promise<boolean> => {
     if (stopped) return false
@@ -1251,9 +1107,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       config: cloneConfig(config),
       resolvedLanguage,
       pinnedKey,
-      diagnostics: lastState.diagnostics
-        ? { ...lastState.diagnostics, remoteServer: remoteServerDiagnostics() }
-        : { localSessionCount: lastState.sessions.length, remoteServer: remoteServerDiagnostics() },
       statusBarText: formatStatusBarText(lastState.active, lastState.followMode, lastState.focusedWorkspace?.branch),
       statusBarTone: statusBarTone(lastState.active)
     }
@@ -1283,7 +1136,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (pendingSettingWrites === 0 && Date.now() - lastSettingsSyncAt >= SETTINGS_RESYNC_MS) {
           await syncSettings()
         }
-        void maybeReconcileRemoteServer()
         const domainIndex = loadOrcaDomainIndex(homeDir)
         const {
           focusedWorkspace,
@@ -1435,7 +1287,6 @@ export default function activate(orca: OrcaWorkerApi): void {
             magpieRoutingDirs(homeDir, config.magpieRoutingDir)
           )
         }
-        snapshotSessions = sessions
 
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
@@ -1490,7 +1341,6 @@ export default function activate(orca: OrcaWorkerApi): void {
                 }
               }
             : {}),
-          remoteServer: remoteServerDiagnostics(),
           localSessionCount: sessions.length - bridgeSessionCount,
           ...(branchNote ? { branchNote } : {}),
           ...(fallbackBlockedReason
@@ -1571,9 +1421,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...state,
       updatedAt: nowMs,
       stateSeq: ++stateSeq,
-      diagnostics: state.diagnostics
-        ? { ...state.diagnostics, remoteServer: remoteServerDiagnostics() }
-        : { localSessionCount: state.sessions.length, remoteServer: remoteServerDiagnostics() },
       statusBarText: formatStatusBarText(state.active, state.followMode, state.focusedWorkspace?.branch),
       statusBarTone: statusBarTone(state.active)
     }
@@ -1875,7 +1722,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (!applied || stopped) return
           restartPollTimer()
           applyConfigToLastState()
-          void maybeReconcileRemoteServer()
           void refresh()
         })
       if (pendingSettingWrites > 0) {
@@ -1933,13 +1779,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   void Promise.all([initialSettingsReady, initialStorageReady]).then(() => {
     if (stopped) return
     restartPollTimer()
-    void maybeReconcileRemoteServer()
     void refresh()
   })
 
   activeDispose = () => {
     stopped = true
-    void stopRemoteServer()
     if (pollTimer) clearTimeout(pollTimer)
     if (debounceTimer) clearTimeout(debounceTimer)
     if (pendingTimer) clearTimeout(pendingTimer)
