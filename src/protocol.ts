@@ -373,8 +373,6 @@ export interface SessionMetrics {
   inFocusedWorkspace?: boolean
   /** Origin root for sessions provided by an external source (e.g. wsl://Ubuntu from wsl-bridge); unset for the local home. */
   originRoot?: string
-  remoteName?: string
-  remoteHost?: string
   /** magpie gateway attribution for the latest request, when routing logs exist. */
   magpie?: MagpieAttribution
 }
