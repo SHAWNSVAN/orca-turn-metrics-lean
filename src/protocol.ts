@@ -340,6 +340,10 @@ export interface SessionMetrics {
   source: AgentSource
   sessionId: string
   title: string
+  /** Display label for the session's project (Orca workspace/project API or cwd fallback). */
+  projectName?: string
+  /** Display label for the session's worktree/workspace (Orca workspace name or cwd fallback). */
+  worktreeName?: string
   cwd?: string
   branch?: string
   model?: string

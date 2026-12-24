@@ -124,11 +124,13 @@ function render(next) {
   const metric = (k, v, big) => `<div class="metric"><span class="k">${k}</span><span class="v${big ? ' big' : ''}">${v}</span></div>`
   const group = (title, inner) => `<section class="card"><h2 class="card-title">${title}</h2>${inner}</section>`
 
-  const sessionGroup = group('会话',
+  const sessionGroup = '<section class="card">' +
+    `<div class="session-project">${esc(a.projectName || '—')}</div>` +
+    `<div class="session-worktree">${esc(a.worktreeName || '—')}</div>` +
     `<div class="session-name">${esc(a.title || a.sessionId || '未命名会话')}</div>` +
     `<div class="session-meta">${esc(a.source)} · ${esc(a.model || '模型未知')}${a.magpie?.served ? ' → ' + esc((a.magpie.provider ? a.magpie.provider + '/' : '') + a.magpie.served) : ''}${next.followMode === 'extra-root-fallback' ? ` · 非当前工作区（最近活跃${fmtAge(Math.max(a.updatedAt || 0, a.latestTurn?.endedAt || 0))}）` : ''}${a.remoteName ? ` · 远端 ${esc(a.remoteName)}${a.remoteHost ? '@' + esc(a.remoteHost) : ''}` : a.originRoot ? ' · 来源 ' + esc(a.originRoot) : ''}</div>` +
     metric('最后对话', fmtLastTurn(a.lastTurnAt || a.latestTurn?.endedAt || a.latestTurn?.startedAt || a.updatedAt)) +
-    branchMetric)
+    branchMetric + '</section>'
 
   let usage = ''
   if (ctx) {

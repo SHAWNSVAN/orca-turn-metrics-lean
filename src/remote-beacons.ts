@@ -244,6 +244,12 @@ function compactSession(session: SessionMetrics, level: number): Record<string, 
           .filter((turn): turn is TurnMetric => turn !== null)
       : []
   }
+  // Keep the short project/worktree labels at every trim level so remote
+  // cards still have their three-line title after beacon truncation.
+  const projectName = clip(session.projectName || '', 80).trim()
+  if (projectName) out.projectName = projectName
+  const worktreeName = clip(session.worktreeName || '', 120).trim()
+  if (worktreeName) out.worktreeName = worktreeName
   if (includeOptional) {
     const cwd = clipOptional(session.cwd, textLimit)
     if (cwd !== undefined) out.cwd = cwd
@@ -660,7 +666,7 @@ function sanitizeSession(raw: unknown): SessionMetrics | null {
           .filter((turn): turn is TurnMetric => turn !== null)
       : []
   }
-  for (const keyName of ['cwd', 'branch', 'model', 'originRoot'] as const) {
+  for (const keyName of ['cwd', 'branch', 'model', 'originRoot', 'projectName', 'worktreeName'] as const) {
     if (typeof raw[keyName] === 'string') out[keyName] = clip(raw[keyName], 1024)
   }
   const usageBuckets = cloneUsageBuckets(raw.usageBuckets)

@@ -139,6 +139,130 @@ interface BridgeSessionsResult {
   }
 }
 
+export interface SessionLabelEntry {
+  pathKey: string
+  projectName?: string
+  worktreeName?: string
+}
+
+export interface SessionLabels {
+  projectName?: string
+  worktreeName?: string
+}
+
+function normalizeLabelPath(p?: string | null): string {
+  let s = String(p || '').trim()
+  if (!s) return ''
+  s = s.replace(/^file:\/\//i, '')
+  s = s.replace(/\\/g, '/').replace(/\/+/g, '/')
+  if (s.length > 1) s = s.replace(/\/+$/, '')
+  return s
+}
+
+function labelPathKey(p?: string | null): string {
+  const s = normalizeLabelPath(p)
+  if (!s) return ''
+  const windowsStyle = /^[A-Za-z]:\//.test(s) || s.startsWith('//')
+  return windowsStyle ? s.toLowerCase() : s
+}
+
+function trimLabel(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+function pathBasename(p?: string | null): string {
+  const s = normalizeLabelPath(p)
+  if (!s || s === '/') return ''
+  const idx = s.lastIndexOf('/')
+  return idx >= 0 ? s.slice(idx + 1) : s
+}
+
+/** Build a longest-prefix cwd -> label index from workspace.list / project.list rows. */
+export function buildWorkspaceLabelIndex(workspaces: unknown, projects: unknown): SessionLabelEntry[] {
+  const projectNameById = new Map<string, string>()
+  for (const p of Array.isArray(projects) ? projects : []) {
+    if (!p || typeof p !== 'object') continue
+    const row = p as Record<string, unknown>
+    const id = trimLabel(row.id)
+    const name = trimLabel(row.name)
+    if (id && name) projectNameById.set(id, name)
+  }
+  const index: SessionLabelEntry[] = []
+  for (const w of Array.isArray(workspaces) ? workspaces : []) {
+    if (!w || typeof w !== 'object') continue
+    const row = w as Record<string, unknown>
+    const pathKey = labelPathKey(typeof row.path === 'string' ? row.path : '')
+    if (!pathKey) continue
+    const projectId = trimLabel(row.projectId)
+    const projectName =
+      trimLabel(row.project) || (projectId ? projectNameById.get(projectId) || '' : '') || undefined
+    const worktreeName = trimLabel(row.name) || pathBasename(String(row.path || '')) || undefined
+    if (!projectName && !worktreeName) continue
+    index.push({
+      pathKey,
+      ...(projectName ? { projectName } : {}),
+      ...(worktreeName ? { worktreeName } : {})
+    })
+  }
+  return index
+}
+
+/** Path-only fallback when host workspace/project lists are unavailable or miss the cwd. */
+export function fallbackSessionLabels(cwd?: string | null): SessionLabels {
+  const s = normalizeLabelPath(cwd)
+  if (!s) return {}
+  const workspaceMatch = s.match(/(?:^|\/)orca\/workspaces\/([^/]+)\/([^/]+)(?:\/|$)/i)
+  if (workspaceMatch) {
+    return { projectName: workspaceMatch[1], worktreeName: workspaceMatch[2] }
+  }
+  const projectMatch = s.match(/(?:^|\/)orca\/projects\/([^/]+)(?:\/|$)/i)
+  if (projectMatch) {
+    return { projectName: projectMatch[1], worktreeName: projectMatch[1] }
+  }
+  const base = pathBasename(s)
+  return base ? { projectName: base, worktreeName: base } : {}
+}
+
+export function resolveSessionLabels(
+  cwd: string | null | undefined,
+  index: readonly SessionLabelEntry[]
+): SessionLabels {
+  const cwdKey = labelPathKey(cwd)
+  let best: SessionLabelEntry | null = null
+  if (cwdKey) {
+    for (const entry of index) {
+      if (!entry.pathKey) continue
+      const isPrefix =
+        cwdKey === entry.pathKey ||
+        cwdKey.startsWith(entry.pathKey === '/' ? '/' : entry.pathKey + '/')
+      if (!isPrefix) continue
+      if (!best || entry.pathKey.length > best.pathKey.length) best = entry
+    }
+  }
+  const fallback = fallbackSessionLabels(cwd)
+  const projectName = (best?.projectName || '') || fallback.projectName
+  const worktreeName = (best?.worktreeName || '') || fallback.worktreeName
+  return {
+    ...(projectName ? { projectName } : {}),
+    ...(worktreeName ? { worktreeName } : {})
+  }
+}
+
+/** Fill labels from cwd while preserving non-empty labels already present (e.g. remote beacons). */
+export function applySessionLabels(session: SessionMetrics, index: readonly SessionLabelEntry[]): SessionMetrics {
+  const existingProject = trimLabel(session.projectName)
+  const existingWorktree = trimLabel(session.worktreeName)
+  const resolved = resolveSessionLabels(session.cwd, index)
+  const projectName = existingProject || resolved.projectName
+  const worktreeName = existingWorktree || resolved.worktreeName
+  if (!projectName && !worktreeName) return session
+  return {
+    ...session,
+    ...(projectName ? { projectName } : {}),
+    ...(worktreeName ? { worktreeName } : {})
+  }
+}
+
 function defaultConfig(): PluginConfig {
   return {
     clickOpenMode: 'sidebar',
@@ -716,8 +840,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
+      // Fetch workspace/project lists every refresh even without a focused
+      // workspace: they feed session project/worktree labels. Failures are
+      // silent and never block the local refresh path.
+      let workspaceRows: unknown[] = []
       if (orca.host.has('workspace.list')) {
         const wsList = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
+        if (Array.isArray(wsList?.workspaces)) workspaceRows = wsList.workspaces
         if (wsList?.workspaces && focusedWorkspace?.id) {
           const match = wsList.workspaces.find((w) => w.id === focusedWorkspace?.id)
           if (match) {
@@ -735,6 +864,12 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         }
       }
+      let projectRows: unknown[] = []
+      if (orca.host.has('project.list')) {
+        const projectList = await orca.host.call('project.list').catch(() => null)
+        if (Array.isArray(projectList?.projects)) projectRows = projectList.projects
+      }
+      const workspaceLabels = buildWorkspaceLabelIndex(workspaceRows, projectRows)
 
       // Without a focused workspace there is no selector to list agents by;
       // calling with undefined makes the host log selector_not_found every poll.
@@ -1015,7 +1150,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       knownProviderByVariant,
       workingEntries,
       isSharedPathWorkspace,
-      hostTitles
+      hostTitles,
+      workspaceLabels
     }
   }
 
@@ -1191,7 +1327,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           knownProviderByVariant,
           workingEntries,
           isSharedPathWorkspace,
-          hostTitles
+          hostTitles,
+          workspaceLabels
         } = await resolveHostContext(domainIndex)
 
         // Focused workspace's branch, for the status-bar segment and the
@@ -1329,7 +1466,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
         }
 
-        const mergedSessions = mergeRemoteSessions(sessions, remoteReader.getSessions())
+        const mergedSessions = mergeRemoteSessions(sessions, remoteReader.getSessions()).map((session) =>
+          applySessionLabels(session, workspaceLabels)
+        )
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
           workspaceSessionPrefixes: workspaceSessionPrefixes.any,
