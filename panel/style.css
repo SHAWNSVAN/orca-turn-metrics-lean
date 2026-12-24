@@ -1,98 +1,82 @@
-/* GitHub Primer default functional tokens, verified against
-   @primer/primitives 11.10.1 (functional/themes/light.css, dark.css). */
+/* Follows Orca host theme tokens (--orca-*) and the light/dark class on
+   <html>. The --tm-* values below are only fallbacks for standalone use;
+   Orca's injected --orca-* variables always take precedence. */
 :root{
   color-scheme:light dark;
-  --fgColor-default:#1f2328;--fgColor-muted:#59636e;--fgColor-accent:#0969da;
-  --fgColor-success:#1a7f37;--fgColor-attention:#9a6700;--fgColor-danger:#d1242f;
-  --fgColor-onEmphasis:#ffffff;
-  --bgColor-default:#ffffff;--bgColor-muted:#f6f8fa;--bgColor-inset:#f6f8fa;
-  --bgColor-accent-emphasis:#0969da;--bgColor-accent-muted:#ddf4ff;
-  --bgColor-success-emphasis:#1f883d;--bgColor-success-muted:#dafbe1;
-  --bgColor-attention-muted:#fff8c5;--bgColor-danger-muted:#ffebe9;
-  --borderColor-default:#d1d9e0;--borderColor-muted:#d1d9e0b3;
-  --borderColor-accent-emphasis:#0969da;
-  --button-default-bgColor-rest:#f6f8fa;--button-default-bgColor-hover:#eff2f5;
-  --button-default-bgColor-active:#e6eaef;--button-default-fgColor-rest:#25292e;
-  --button-default-borderColor-rest:#d1d9e0;
-  --button-primary-bgColor-rest:#1f883d;--button-primary-bgColor-hover:#1c8139;
-  --button-primary-bgColor-active:#197935;--button-primary-fgColor-rest:#ffffff;
-  --button-primary-borderColor-rest:#1f232826;
-  --focus-outlineColor:#0969da;
+  --tm-bg:#ffffff;--tm-fg:#1f2328;--tm-card:#ffffff;--tm-border:#d1d9e0;
+  --tm-muted-fg:#59636e;--tm-muted:#f6f8fa;--tm-secondary:#f6f8fa;
+  --tm-secondary-fg:#25292e;--tm-accent:#eff2f5;--tm-accent-fg:#1f2328;
+  --tm-primary:#0969da;--tm-primary-fg:#ffffff;--tm-ring:#0969da;
+  --tm-danger:#d1242f;--tm-danger-fg:#ffffff;
+  --tm-success:#1a7f37;--tm-attention:#9a6700;
+  --tm-font-sans:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
 }
-@media(prefers-color-scheme:dark){
-  :root{
-    --fgColor-default:#f0f6fc;--fgColor-muted:#9198a1;--fgColor-accent:#4493f8;
-    --fgColor-success:#3fb950;--fgColor-attention:#d29922;--fgColor-danger:#f85149;
-    --fgColor-onEmphasis:#ffffff;
-    --bgColor-default:#0d1117;--bgColor-muted:#151b23;--bgColor-inset:#010409;
-    --bgColor-accent-emphasis:#1f6feb;--bgColor-accent-muted:#388bfd1a;
-    --bgColor-success-emphasis:#238636;--bgColor-success-muted:#2ea04326;
-    --bgColor-attention-muted:#bb800926;--bgColor-danger-muted:#f851491a;
-    --borderColor-default:#3d444d;--borderColor-muted:#3d444db3;
-    --borderColor-accent-emphasis:#1f6feb;
-    --button-default-bgColor-rest:#212830;--button-default-bgColor-hover:#262c36;
-    --button-default-bgColor-active:#2a313c;--button-default-fgColor-rest:#f0f6fc;
-    --button-default-borderColor-rest:#3d444d;
-    --button-primary-bgColor-rest:#238636;--button-primary-bgColor-hover:#29903b;
-    --button-primary-bgColor-active:#2e9a40;--button-primary-fgColor-rest:#ffffff;
-    --button-primary-borderColor-rest:#ffffff26;
-    --focus-outlineColor:#1f6feb;
-  }
+html.dark{
+  --tm-bg:#0d1117;--tm-fg:#f0f6fc;--tm-card:#0d1117;--tm-border:#3d444d;
+  --tm-muted-fg:#9198a1;--tm-muted:#151b23;--tm-secondary:#212830;
+  --tm-secondary-fg:#f0f6fc;--tm-accent:#262c36;--tm-accent-fg:#f0f6fc;
+  --tm-primary:#1f6feb;--tm-primary-fg:#ffffff;--tm-ring:#1f6feb;
+  --tm-danger:#f85149;--tm-danger-fg:#ffffff;
+  --tm-success:#3fb950;--tm-attention:#d29922;
 }
 *{box-sizing:border-box}
 body{
   margin:0;
-  font:14px/1.65 "PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
-  letter-spacing:0;color:var(--fgColor-default);background:var(--bgColor-default);
+  font:14px/1.65 var(--orca-font-sans,var(--tm-font-sans));
+  letter-spacing:0;color:var(--orca-foreground,var(--tm-fg));background:var(--orca-background,var(--tm-bg));
 }
 .shell{padding:12px;display:flex;flex-direction:column;gap:10px;max-width:420px;margin:0 auto}
 .hdr{display:flex;align-items:center;gap:8px}
 .title{font-weight:600;font-size:14px}
 .badge{
-  color:var(--fgColor-success);background:var(--bgColor-success-muted);
-  border:1px solid var(--borderColor-default);border-radius:999px;
+  color:var(--tm-success);
+  background:color-mix(in srgb,var(--tm-success) 15%,transparent);
+  border:1px solid var(--orca-border,var(--tm-border));border-radius:999px;
   padding:0 8px;font-size:12px;font-weight:600;line-height:1.8;
 }
 .hdr button{margin-left:auto}
-/* Primer button: 6px radius, 1px border, 14px/500, small padding 3px 12px */
+/* Secondary button; radius follows the Orca theme */
 button{
-  background:var(--button-default-bgColor-rest);color:var(--button-default-fgColor-rest);
-  border:1px solid var(--button-default-borderColor-rest);border-radius:6px;
+  background:var(--orca-secondary,var(--tm-secondary));color:var(--orca-secondary-foreground,var(--tm-secondary-fg));
+  border:1px solid var(--orca-border,var(--tm-border));border-radius:var(--orca-radius,6px);
   padding:3px 12px;cursor:pointer;font:inherit;font-size:14px;font-weight:500;line-height:20px;
 }
-button:hover{background:var(--button-default-bgColor-hover)}
-button:active{background:var(--button-default-bgColor-active)}
-button:focus-visible{outline:2px solid var(--focus-outlineColor);outline-offset:2px}
-/* Selected = Primer primary semantics */
+button:hover{background:var(--orca-accent,var(--tm-accent));color:var(--orca-accent-foreground,var(--tm-accent-fg))}
+button:active{background:color-mix(in srgb,var(--orca-accent,var(--tm-accent)) 80%,var(--orca-secondary,var(--tm-secondary)))}
+button:focus-visible{outline:2px solid var(--orca-ring,var(--tm-ring));outline-offset:2px}
+/* Selected = primary semantics */
 button.on{
-  background:var(--button-primary-bgColor-rest);color:var(--button-primary-fgColor-rest);
-  border-color:var(--button-primary-borderColor-rest);font-weight:600;
+  background:var(--orca-primary,var(--tm-primary));color:var(--orca-primary-foreground,var(--tm-primary-fg));
+  border-color:var(--orca-primary,var(--tm-primary));font-weight:600;
 }
-button.on:hover{background:var(--button-primary-bgColor-hover)}
-button.on:active{background:var(--button-primary-bgColor-active)}
+button.on:hover{background:color-mix(in srgb,var(--orca-primary,var(--tm-primary)) 88%,var(--orca-primary-foreground,var(--tm-primary-fg)))}
+button.on:active{background:color-mix(in srgb,var(--orca-primary,var(--tm-primary)) 78%,var(--orca-primary-foreground,var(--tm-primary-fg)))}
 button.on::before{content:"✓ "}
-.card{background:var(--bgColor-default);border:1px solid var(--borderColor-default);border-radius:6px;padding:10px 12px}
+.card{
+  background:var(--orca-card,var(--tm-card));color:var(--orca-card-foreground,var(--orca-foreground,var(--tm-fg)));
+  border:1px solid var(--orca-border,var(--tm-border));border-radius:var(--orca-radius,6px);padding:10px 12px;
+}
 .card[hidden]{display:none}
-.card-title{font-size:14px;font-weight:600;margin:0 0 8px}
+.card-title{font-size:14px;font-weight:600;margin:0 0 8px;color:var(--orca-card-foreground,var(--orca-foreground,var(--tm-fg)))}
 #groups{display:flex;flex-direction:column;gap:10px}
-.session-project,.session-worktree{color:var(--fgColor-muted);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.session-project,.session-worktree{color:var(--orca-muted-foreground,var(--tm-muted-fg));font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .session-project{margin-bottom:1px}
 .session-worktree{margin-bottom:2px}
 .session-name{font-size:14px;font-weight:600;line-height:1.6;overflow-wrap:anywhere}
-.session-meta{color:var(--fgColor-muted);overflow-wrap:anywhere}
+.session-meta{color:var(--orca-muted-foreground,var(--tm-muted-fg));overflow-wrap:anywhere}
 .metric{display:grid;grid-template-columns:96px 1fr;gap:4px 12px;padding:5px 0;align-items:baseline}
-.metric + .metric{border-top:1px solid var(--borderColor-muted)}
-.metric .k{color:var(--fgColor-muted)}
+.metric + .metric{border-top:1px solid var(--orca-border,var(--tm-border))}
+.metric .k{color:var(--orca-muted-foreground,var(--tm-muted-fg))}
 .metric .v{text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .metric .v.big{font-size:16px;font-weight:600}
-.bar{height:6px;background:var(--bgColor-muted);border:1px solid var(--borderColor-muted);border-radius:999px;overflow:hidden;margin:6px 0 2px}
-.bar>i{display:block;height:100%;background:var(--bgColor-accent-emphasis)}
-.turn{padding:6px 0;border-top:1px solid var(--borderColor-muted);font-variant-numeric:tabular-nums}
+.bar{height:6px;background:var(--orca-muted,var(--tm-muted));border:1px solid var(--orca-border,var(--tm-border));border-radius:999px;overflow:hidden;margin:6px 0 2px}
+.bar>i{display:block;height:100%;background:var(--orca-primary,var(--tm-primary))}
+.turn{padding:6px 0;border-top:1px solid var(--orca-border,var(--tm-border));font-variant-numeric:tabular-nums}
 .turn:first-child{border-top:none}
 .turn-head{font-weight:600}
-.turn-detail{color:var(--fgColor-muted);overflow-wrap:anywhere}
-.muted{color:var(--fgColor-muted)}
-.warn{color:var(--fgColor-attention);font-weight:600}
-.danger{color:var(--fgColor-danger);font-weight:600}
-.diag{color:var(--fgColor-muted);font-size:12px;line-height:1.6;overflow-wrap:anywhere;padding:2px 2px 0}
+.turn-detail{color:var(--orca-muted-foreground,var(--tm-muted-fg));overflow-wrap:anywhere}
+.muted{color:var(--orca-muted-foreground,var(--tm-muted-fg))}
+.warn{color:var(--tm-attention);font-weight:600}
+.danger{color:var(--orca-destructive,var(--tm-danger));font-weight:600}
+.diag{color:var(--orca-muted-foreground,var(--tm-muted-fg));font-size:12px;line-height:1.6;overflow-wrap:anywhere;padding:2px 2px 0}
 .diag[hidden]{display:none}
